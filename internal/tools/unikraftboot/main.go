@@ -106,9 +106,95 @@ type bootReport struct {
 	CleanupErrors     []string `json:"cleanup_errors,omitempty"`
 	SiblingLinkTested bool     `json:"sibling_link_tested"`
 	AttestationTested bool     `json:"attestation_tested"`
+	ProcessorCount    int      `json:"processor_count"`
+	MemoryMB          int      `json:"memory_mb"`
+	RequiredMarkers   []string `json:"required_markers"`
 }
 
-func snpConfiguration(id, state, pipe string) map[string]any {
+type markerFlags []string
+
+func (m *markerFlags) String() string { return strings.Join(*m, ", ") }
+func (m *markerFlags) Set(value string) error {
+	if strings.TrimSpace(value) == "" {
+		return errors.New("readiness marker must not be empty")
+	}
+	*m = append(*m, value)
+	return nil
+}
+
+type bootOptions struct {
+	CPUs     int
+	MemoryMB int
+	Markers  markerFlags
+}
+
+func (o bootOptions) validate(sibling siblingOptions) error {
+	if o.CPUs < 1 || o.CPUs > 256 || o.MemoryMB < 34 || o.MemoryMB > 1048576 {
+		return errors.New("require 1..256 VPs and 34..1048576 MiB of HCS memory")
+	}
+	if o.CPUs > 1 && len(o.Markers) == 0 {
+		return errors.New("multi-VP tests require explicit -marker readiness checks; a hello-world boot is not AP proof")
+	}
+	for _, marker := range o.Markers {
+		if strings.TrimSpace(marker) == "" {
+			return errors.New("readiness marker must not be empty")
+		}
+	}
+	if sibling.Group != "" && (o.CPUs != 1 || o.MemoryMB != 34 || len(o.Markers) != 0) {
+		return errors.New("legacy sibling proof requires one VP, 34 MiB and its original discovery markers")
+	}
+	return nil
+}
+
+func (o bootOptions) proofMarkers() []*regexp.Regexp {
+	if len(o.Markers) == 0 {
+		return bootMarkers
+	}
+	markers := []*regexp.Regexp{bootMarkers[0]}
+	for _, marker := range o.Markers {
+		markers = append(markers, regexp.MustCompile(regexp.QuoteMeta(marker)))
+	}
+	return markers
+}
+
+func manifestResources(path string) (cpus, memoryMB int, err error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	var manifest struct {
+		GuestArch    string `json:"guest_arch"`
+		GuestConfigs []struct {
+			IsolationType struct {
+				SNP *json.RawMessage `json:"snp"`
+			} `json:"isolation_type"`
+			Image struct {
+				LinuxDirect *struct {
+					ProcessorCount  int    `json:"processor_count"`
+					MemoryPageCount uint64 `json:"memory_page_count"`
+				} `json:"snp_linux_direct"`
+			} `json:"image"`
+		} `json:"guest_configs"`
+	}
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return 0, 0, err
+	}
+	if manifest.GuestArch != "x64" || len(manifest.GuestConfigs) != 1 ||
+		manifest.GuestConfigs[0].IsolationType.SNP == nil ||
+		manifest.GuestConfigs[0].Image.LinuxDirect == nil {
+		return 0, 0, errors.New("manifest must describe one x64 direct-SNP guest")
+	}
+	image := manifest.GuestConfigs[0].Image.LinuxDirect
+	if image.ProcessorCount < 1 || image.ProcessorCount > 256 ||
+		image.MemoryPageCount < 8192 || image.MemoryPageCount > (1048576-2)*256 ||
+		image.MemoryPageCount%256 != 0 {
+		return 0, 0, errors.New("manifest has an unsupported VP count or memory layout")
+	}
+	// Hyper-V also needs room for the relocated VMSA granule after guest RAM.
+	return image.ProcessorCount, int(image.MemoryPageCount/256) + 2, nil
+}
+
+func snpConfiguration(id, state, pipe string, options bootOptions) map[string]any {
 	launchData := sha256.Sum256([]byte("unikraft-discovery-" + id))
 	return map[string]any{
 		"SchemaVersion":                     map[string]int{"Major": 2, "Minor": 5},
@@ -121,8 +207,8 @@ func snpConfiguration(id, state, pipe string) map[string]any {
 				"SecureBootTemplateId":    "1734c6e8-3154-4dda-ba5f-a874cc483422",
 			}},
 			"ComputeTopology": map[string]any{
-				"Memory":    map[string]any{"SizeInMB": 34, "AllowOvercommit": false},
-				"Processor": map[string]int{"Count": 1},
+				"Memory":    map[string]any{"SizeInMB": options.MemoryMB, "AllowOvercommit": false},
+				"Processor": map[string]int{"Count": options.CPUs},
 			},
 			"GuestState": map[string]any{
 				"GuestStateFilePath":  state,
@@ -145,15 +231,23 @@ func snpConfiguration(id, state, pipe string) map[string]any {
 }
 
 func markersSeen(data []byte) []bool {
-	seen := make([]bool, len(bootMarkers))
-	for i, marker := range bootMarkers {
+	return markersSeenFor(data, bootMarkers)
+}
+
+func markersSeenFor(data []byte, markers []*regexp.Regexp) []bool {
+	seen := make([]bool, len(markers))
+	for i, marker := range markers {
 		seen[i] = marker.Match(data)
 	}
 	return seen
 }
 
 func requireMarkers(data []byte) error {
-	for _, marker := range bootMarkers {
+	return requireMarkerSet(data, bootMarkers)
+}
+
+func requireMarkerSet(data []byte, markers []*regexp.Regexp) error {
+	for _, marker := range markers {
 		if !marker.Match(data) {
 			return fmt.Errorf("missing guest marker: %s", marker)
 		}
@@ -289,8 +383,11 @@ func localOutput(path string) (string, error) {
 	return absolute, nil
 }
 
-func boot(source, expected, output string, timeout time.Duration, sibling siblingOptions) (run string, err error) {
+func boot(source, expected, output string, timeout time.Duration, sibling siblingOptions, options bootOptions) (run string, err error) {
 	if err := sibling.validate(); err != nil {
+		return "", err
+	}
+	if err := options.validate(sibling); err != nil {
 		return "", err
 	}
 	if !winapi.IsElevated() {
@@ -315,11 +412,22 @@ func boot(source, expected, output string, timeout time.Duration, sibling siblin
 	state := filepath.Join(run, "guest.vmgs")
 	report := bootReport{
 		Result: "FAIL", SystemID: systemID,
-		Scope:         "Direct SNP boot and root VMBus discovery; not sibling interoperability or attestation",
-		Console:       filepath.Join(run, "console.log"),
-		Configuration: filepath.Join(run, "hcs-config.json"),
+		Scope:          "Direct SNP boot and root VMBus discovery; not sibling interoperability or attestation",
+		Console:        filepath.Join(run, "console.log"),
+		Configuration:  filepath.Join(run, "hcs-config.json"),
+		ProcessorCount: options.CPUs, MemoryMB: options.MemoryMB,
 	}
-	proof := requireMarkers
+	markers := append([]*regexp.Regexp(nil), options.proofMarkers()...)
+	if sibling.Group != "" {
+		markers = append(markers, siblingMarkers...)
+	}
+	for _, marker := range markers {
+		report.RequiredMarkers = append(report.RequiredMarkers, marker.String())
+	}
+	proof := func(data []byte) error { return requireMarkerSet(data, markers) }
+	if len(options.Markers) != 0 {
+		report.Scope = "Direct SNP boot with explicit console readiness markers; not attestation"
+	}
 	if sibling.Group != "" {
 		report.Scope = "Direct SNP provider: sibling control, 16 echo replies, inbound doorbells and guest teardown; Linux receipt checked by pair launcher"
 		proof = requireSiblingMarkers
@@ -403,13 +511,13 @@ func boot(source, expected, output string, timeout time.Duration, sibling siblin
 		cancel()
 		listener.Close()
 		result := <-done
-		report.MarkersSeen = markersSeen(result.data)
+		report.MarkersSeen = markersSeenFor(result.data, markers)
 		if sibling.Group != "" {
 			report.SiblingLinkTested = requireSiblingMarkers(result.data) == nil
 		}
 		err = errors.Join(err, result.err)
 	}()
-	configuration := snpConfiguration(systemID, state, pipe)
+	configuration := snpConfiguration(systemID, state, pipe, options)
 	sibling.configure(configuration)
 	config, err := json.MarshalIndent(configuration, "", "  ")
 	if err != nil {
@@ -445,13 +553,42 @@ func main() {
 	group := flag.String("sibling-group", "", "Existing mixed-pair sibling group GUID")
 	section := flag.String("sibling-section", "", "Existing shared section HCS object name")
 	length := flag.Int("sibling-length", 0, "Existing shared section length in bytes")
+	cpus := flag.Int("cpus", 1, "VP count (must match the IGVM; multi-VP requires explicit readiness markers)")
+	memory := flag.Int("memory", 34, "HCS memory in MiB, including the relocated VMSA granule")
+	manifest := flag.String("manifest", "", "IGVM launch manifest; infer resources and reject conflicting -cpus/-memory")
+	var markers markerFlags
+	flag.Var(&markers, "marker", "Required literal console marker; repeat for each VP and the ready barrier (SNP evidence is always required)")
 	flag.Parse()
 	if flag.NArg() != 0 || *source == "" || *expected == "" || *timeout < 15*time.Second || *timeout > 180*time.Second {
-		fmt.Fprintln(os.Stderr, "usage: unikraftboot -vmgs FILE -sha256 HASH [-output DIRECTORY] [-timeout 90s]")
+		fmt.Fprintln(os.Stderr, "usage: unikraftboot -vmgs FILE -sha256 HASH [options]")
+		flag.PrintDefaults()
 		os.Exit(2)
 	}
-	run, err := boot(*source, *expected, *output, *timeout,
-		siblingOptions{Group: *group, Section: *section, Length: *length})
+	if *manifest != "" {
+		manifestCPUs, manifestMemory, err := manifestResources(*manifest)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		conflict := false
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "cpus" && *cpus != manifestCPUs || f.Name == "memory" && *memory != manifestMemory {
+				conflict = true
+			}
+		})
+		if conflict {
+			fmt.Fprintln(os.Stderr, "-cpus/-memory conflicts with the IGVM launch manifest")
+			os.Exit(2)
+		}
+		*cpus, *memory = manifestCPUs, manifestMemory
+	}
+	options := bootOptions{CPUs: *cpus, MemoryMB: *memory, Markers: markers}
+	sibling := siblingOptions{Group: *group, Section: *section, Length: *length}
+	if err := options.validate(sibling); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	run, err := boot(*source, *expected, *output, *timeout, sibling, options)
 	fmt.Println("Results:", run)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -459,6 +596,8 @@ func main() {
 	}
 	if *group != "" {
 		fmt.Println("PASS: direct SNP sibling provider echoed 16 packets, received doorbells and cleaned up")
+	} else if len(markers) != 0 {
+		fmt.Println("PASS: direct SNP boot, required readiness markers and cleanup")
 	} else {
 		fmt.Println("PASS: direct SNP boot and root VMBus discovery (sibling link not tested)")
 	}

@@ -52,7 +52,7 @@ func TestSiblingConfiguration(t *testing.T) {
 	if err := options.validate(); err != nil {
 		t.Fatal(err)
 	}
-	config := snpConfiguration("owned", "state", "pipe")
+	config := snpConfiguration("owned", "state", "pipe", bootOptions{CPUs: 1, MemoryMB: 34})
 	options.configure(config)
 	data, err := json.Marshal(config)
 	if err != nil {
@@ -78,7 +78,7 @@ func TestSiblingConfiguration(t *testing.T) {
 }
 
 func TestConfiguration(t *testing.T) {
-	value := snpConfiguration("owned-id", `C:\test\guest.vmgs`, `\\.\pipe\unique`)
+	value := snpConfiguration("owned-id", `C:\test\guest.vmgs`, `\\.\pipe\unique`, bootOptions{CPUs: 1, MemoryMB: 34})
 	encoded, err := json.Marshal(value)
 	if err != nil {
 		t.Fatal(err)
@@ -105,6 +105,106 @@ func TestConfiguration(t *testing.T) {
 	}
 }
 
+func TestBootOptions(t *testing.T) {
+	for _, options := range []bootOptions{
+		{CPUs: 1, MemoryMB: 34},
+		{CPUs: 2, MemoryMB: 130, Markers: markerFlags{"VP0 ready", "VP1 ready", "all VPs ready"}},
+	} {
+		if err := options.validate(siblingOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		config := snpConfiguration("owned", "state", "pipe", options)
+		topology := config["VirtualMachine"].(map[string]any)["ComputeTopology"].(map[string]any)
+		if topology["Memory"].(map[string]any)["SizeInMB"] != options.MemoryMB ||
+			topology["Processor"].(map[string]int)["Count"] != options.CPUs {
+			t.Fatal("configured resources were not passed to HCS")
+		}
+	}
+	for _, options := range []bootOptions{
+		{CPUs: 0, MemoryMB: 34},
+		{CPUs: 257, MemoryMB: 34},
+		{CPUs: 1, MemoryMB: 33},
+		{CPUs: 1, MemoryMB: 1048577},
+		{CPUs: 2, MemoryMB: 130},
+		{CPUs: 1, MemoryMB: 34, Markers: markerFlags{" "}},
+	} {
+		if options.validate(siblingOptions{}) == nil {
+			t.Fatalf("accepted invalid options: %+v", options)
+		}
+	}
+	options := bootOptions{CPUs: 1, MemoryMB: 34}
+	if err := options.validate(siblingOptions{Group: "existing"}); err != nil {
+		t.Fatal(err)
+	}
+	options.Markers = markerFlags{"early boot"}
+	if options.validate(siblingOptions{Group: "existing"}) == nil {
+		t.Fatal("custom proof must not weaken sibling validation")
+	}
+	var markers markerFlags
+	if markers.Set(" ") == nil || markers.Set("VP1 ready") != nil || len(markers) != 1 {
+		t.Fatal("repeatable marker flag accepted an empty value or lost a marker")
+	}
+}
+
+func TestManifestResources(t *testing.T) {
+	valid := `{"guest_arch":"x64","guest_configs":[{
+		"isolation_type":{"snp":{}},
+		"image":{"snp_linux_direct":{"processor_count":2,"memory_page_count":32768}}
+	}]}`
+	path := filepath.Join(t.TempDir(), "launch-manifest.json")
+	for name, data := range map[string]string{
+		"valid":         valid,
+		"no SNP":        strings.Replace(valid, `"snp":{}`, `"snp":null`, 1),
+		"wrong arch":    strings.Replace(valid, `"x64"`, `"arm64"`, 1),
+		"no image":      `{}`,
+		"invalid JSON":  `{`,
+		"zero VPs":      strings.Replace(valid, `"processor_count":2`, `"processor_count":0`, 1),
+		"too many VPs":  strings.Replace(valid, `"processor_count":2`, `"processor_count":257`, 1),
+		"unaligned RAM": strings.Replace(valid, `32768`, `32769`, 1),
+		"RAM overflow":  strings.Replace(valid, `32768`, `18446744073709551615`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cpus, memory, err := manifestResources(path)
+			if name == "valid" {
+				if err != nil || cpus != 2 || memory != 130 {
+					t.Fatalf("wrong manifest resources: %d %d %v", cpus, memory, err)
+				}
+			} else if err == nil {
+				t.Fatal("accepted unsupported manifest")
+			}
+		})
+	}
+}
+
+func TestCustomReadinessProof(t *testing.T) {
+	options := bootOptions{CPUs: 2, MemoryMB: 130, Markers: markerFlags{
+		"VP0 ready", "VP1 ready [1]", "all VPs ready",
+	}}
+	markers := options.proofMarkers()
+	console := "hyperv: isolation type 2 (SNP), paravisor absent\nVP0 ready\nVP1 ready [1]\nall VPs ready\n"
+	if err := requireMarkerSet([]byte(console), markers); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{
+		goodConsole,
+		strings.ReplaceAll(console, "VP1 ready [1]", ""),
+		strings.ReplaceAll(console, "VP1 ready [1]", "VP1 ready 1"),
+		strings.ReplaceAll(console, "all VPs ready", ""),
+		strings.ReplaceAll(console, "isolation type 2 (SNP)", "isolation type 0"),
+	} {
+		if requireMarkerSet([]byte(invalid), markers) == nil {
+			t.Fatal("accepted missing, nonliteral or non-SNP readiness evidence")
+		}
+	}
+	seen := markersSeenFor([]byte(strings.ReplaceAll(console, "VP1 ready [1]", "")), markers)
+	if len(seen) != 4 || !seen[0] || !seen[1] || seen[2] || !seen[3] {
+		t.Fatalf("incorrect readiness report: %v", seen)
+	}
+}
+
 type oneConnection struct{ net.Conn }
 
 func (l *oneConnection) Accept() (net.Conn, error) { return l.Conn, nil }
@@ -113,9 +213,10 @@ func (l *oneConnection) Addr() net.Addr            { return l.Conn.LocalAddr() }
 
 func TestConsoleCapture(t *testing.T) {
 	for name, text := range map[string]string{
-		"complete":   goodConsole,
-		"incomplete": "Hello world!",
-		"bounded":    strings.Repeat("x", consoleLimit+4096),
+		"complete":        goodConsole,
+		"complete-custom": "hyperv: isolation type 2 (SNP), paravisor absent\nVP1 ready\nall VPs ready\n",
+		"incomplete":      "Hello world!",
+		"bounded":         strings.Repeat("x", consoleLimit+4096),
 	} {
 		t.Run(name, func(t *testing.T) {
 			server, client := net.Pipe()
@@ -134,8 +235,13 @@ func TestConsoleCapture(t *testing.T) {
 			defer log.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			data, err := captureConsole(ctx, &oneConnection{server}, log)
-			if (err == nil) != (name == "complete") || len(data) > consoleLimit {
+			proof := requireMarkers
+			if name == "complete-custom" {
+				markers := (bootOptions{Markers: markerFlags{"VP1 ready", "all VPs ready"}}).proofMarkers()
+				proof = func(data []byte) error { return requireMarkerSet(data, markers) }
+			}
+			data, err := captureConsoleUntil(ctx, &oneConnection{server}, log, proof)
+			if (err == nil) != strings.HasPrefix(name, "complete") || len(data) > consoleLimit {
 				t.Fatalf("unexpected capture verdict/size: %v %d", err, len(data))
 			}
 			if name != "bounded" && string(data) != text {
