@@ -370,26 +370,49 @@ do not enable ordinary backing or relax receipt checks to obtain a boot.
 Native build, matched deployment and hardware recovery remain pending; use
 section 9's T1-T6 handoff rather than treating source acceptance as execution.
 
-### Experimental containerd-owned Unikraft bootstrap
+### Containerd-owned protected Unikraft
 
-The shim can select the service-capable Unikraft package as the protected
-Bootstrap backend for an explicitly owned, mediated pair with 32 MiB of
-backing. The workload is still hardened Linux with protected Import, mediated
-root/GCS and workload-only no-RP. Standalone protected Unikraft is not supported.
+The full HCS path requires an explicitly owned protected pair, mediated
+root/GCS, inherited workload logging, workload-only no-RP and a matched
+128-MiB/one-VP appliance package whose launch manifest measures
+`libukbus_vmbus.aegis_protected=1`. The hardened Linux workload imports the
+diode's existing 32 MiB backing. Unmarked protected Unikraft still runs the
+console-gated bring-up probe: even successful workload Start is an error
+result with no sandbox or seals. Ordinary Unikraft keeps its original path.
 
-The owner attaches its own read-only copy of the verified root and prepares
-the uplink and console before diode Create. Native installation and the
-storage export handshake must both succeed before workload Create. The
-existing Unikraft console readiness check then gates a bounded workload Start.
-Whether the provider can report readiness before that Start is unverified.
-Early console output proves guest execution only; it does not prove backing
-installation, an active root export or provider readiness.
+The diode gets a permanent read-only controller-0 LUN 0, the appliance
+uplink and an exclusive run console. The shim binds the protected management
+port `0x50000002` before diode boot, separately from workload GCS control
+(`0x50000000`), one-way workload logs (`0x50000001`) and time (`0x50000003`).
+These listeners are addressed to the diode runtime VM ID. GCS dynamic stdio
+retains its existing namespace. Ordinary and probe management stay on
+`0x50000001`, without the protected log listener.
 
-Even a successful Start returns a bring-up-only error. The probe never
-publishes a sandbox, exports page metadata or sends seals. Keep
-`protected-pair.log`, `unikraft-console.log` and the cleanup receipt together.
-Native termination/reclaim does not wait for console or storage-control
-housekeeping; an unresolved native decision retains the owner and inputs.
+Native Bootstrap's validated installation receipt and management boot-export
+handshake precede workload Import. Before workload Start, the host prepares
+GCS/log listeners and checks local provider registration and root endpoints
+via the existing management session. This phase does not wait for the
+workload or its native time pipe. After Start, the owner requires the native
+Import receipt, GCS bootstrap, log setup, local peer observations and the
+separately accepted run-specific Windows time pipe. No phase substitutes
+console markers for native evidence or requires time convergence. Log loss
+after setup closes logs only; time or management/control loss stops the pair.
+
+The owner configures workload networking and native live exports (layers and
+scratch), including immutable TCP port publication, then seals backing
+admission before handing off the sandbox. This is not a partition seal. The
+appliance does not accept startup partition masks, standalone boot, writable
+page metadata export or Linux-only storage direct I/O. The workload keeps its
+shell endpoint; the diode role pipe accepts only the existing host seal
+operation, not a guest shell or guest seal opcode. Post-boot callers bind
+each exact role/mask, including zero, to the live owner and verify its receipt.
+Matched runtime packaging and the Aegis workload-then-diode seal gate are
+separate from this HCS path.
+
+Keep `protected-pair.log`, `unikraft-console.log` and the cleanup receipt
+together. Native termination/reclaim does not wait for time, console or
+control housekeeping. Incomplete native cleanup retains the owner and inputs;
+ordinary drainage after a released receipt is not a second reclaim decision.
 
 ### Reduced containerd-owned Linux profile
 

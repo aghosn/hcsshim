@@ -40,6 +40,9 @@ func loadOwnedUnikraft(config *Config) (*UnikraftConfig, error) {
 	if !cfg.LiveStorage || cfg.GCSRelay != config.MediateGCS {
 		return nil, errors.New("owned Unikraft firmware must enable live_storage=1 and match mediate_gcs; no direct-GCS fallback")
 	}
+	if cfg.Protected && (!config.ProtectedShared || !config.WorkloadVmbusNoRp) {
+		return nil, errors.New("aegis_protected=1 requires an owned protected no-RP workload")
+	}
 	if err := config.validateResources(); err != nil {
 		return nil, err
 	}
@@ -66,6 +69,9 @@ func configureOwnedUnikraft(workload, diode *uvm.OptionsLCOW, config *Config, cf
 		(workload.HclEnabled != nil && *workload.HclEnabled) {
 		return errors.New("owned Unikraft requires a direct-SNP workload")
 	}
+	if cfg.Protected && !workload.ForwardStdout && !workload.ForwardStderr {
+		return errors.New("protected Unikraft requires inherited workload GCS log forwarding")
+	}
 	if err := config.validateResources(); err != nil {
 		return err
 	}
@@ -89,6 +95,7 @@ func configureOwnedUnikraft(workload, diode *uvm.OptionsLCOW, config *Config, cf
 	}
 	diode.Appliance = &uvm.LCOWApplianceOptions{
 		NativeStorageControl: true,
+		ProtectedServices:    cfg.Protected,
 		SCSI: map[string]hcsschema.Scsi{guestrequest.ScsiControllerGuids[0]: {
 			Attachments: map[string]hcsschema.Attachment{
 				"0": {Type_: "VirtualDisk", Path: root, ReadOnly: true},
@@ -117,6 +124,9 @@ func (p *Pair) prepareOwnedUnikraft(opts *uvm.OptionsLCOW, cfg *UnikraftConfig, 
 	root := opts.Appliance.SCSI[guestrequest.ScsiControllerGuids[0]].Attachments["0"].Path
 	if err := security.GrantVmGroupAccessWithMask(root, security.AccessMaskAll); err != nil {
 		return fmt.Errorf("grant access to permanent Unikraft boot root: %w", err)
+	}
+	if p.IsProtected() {
+		p.protected.uplinkAttempt = true
 	}
 	endpoint, cleanup, err := PrepareUnikraftUplink(opts.ID, cfg.Network)
 	if err != nil {

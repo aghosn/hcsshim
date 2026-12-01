@@ -17,6 +17,7 @@ import (
 	hcsschema "github.com/Microsoft/hcsshim/internal/hcs/schema2"
 	hcsv2 "github.com/Microsoft/hcsshim/internal/hcs/v2"
 	"github.com/Microsoft/hcsshim/internal/protocol/guestrequest"
+	"github.com/Microsoft/hcsshim/internal/protocol/guestresource"
 )
 
 // protectedSharedOptionsFixture supplies one Bootstrap or Import option shape.
@@ -102,6 +103,25 @@ func TestProtectedSharedApplianceDocument(t *testing.T) {
 	sockets := d.HvSocket.HvSocketConfig.ServiceTable
 	if _, ok := sockets[winio.VsockServiceID(diodecontrol.Port).String()]; !ok || len(sockets) != 1 {
 		t.Fatalf("storage handshake socket missing or unrelated sockets enabled: %v", sockets)
+	}
+
+	// Enable the full profile without changing any protected role or device.
+	// Look up each port independently of the table builder to catch collisions.
+	opts.Appliance.ProtectedServices = true
+	doc, err = makeLCOWVMGSBootDoc(ctx, opts, vm, &hcsschema.VirtualMachineProcessor{Count: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sockets = doc.VirtualMachine.Devices.HvSocket.HvSocketConfig.ServiceTable
+	if opts.Appliance.managementPort() != diodecontrol.ProtectedPort || len(sockets) != 4 ||
+		doc.VirtualMachine.Services != nil {
+		t.Fatalf("wrong protected service shape or native time attached to diode: %v", sockets)
+	}
+	for _, port := range []uint32{diodecontrol.ProtectedPort, diodecontrol.TimesyncPort,
+		guestresource.GCSRelayControlPort, guestresource.GCSRelayLogPort} {
+		if _, ok := sockets[winio.VsockServiceID(port).String()]; !ok || port >= guestresource.GCSRelayIOPortStart {
+			t.Fatalf("missing or colliding protected service %#x", port)
+		}
 	}
 }
 

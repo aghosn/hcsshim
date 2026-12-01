@@ -16,6 +16,7 @@ import (
 
 	"github.com/Microsoft/go-winio/pkg/guid"
 	"github.com/Microsoft/hcsshim/internal/cpugroup"
+	"github.com/Microsoft/hcsshim/internal/diodecontrol"
 	hcsschema "github.com/Microsoft/hcsshim/internal/hcs/schema2"
 	hcsv2 "github.com/Microsoft/hcsshim/internal/hcs/v2"
 	"github.com/Microsoft/hcsshim/internal/log"
@@ -61,6 +62,7 @@ type protectedPair struct {
 	config             *Config
 	backing            *ProtectedBacking
 	unikraft           *UnikraftConfig
+	unikraftControl    *diodecontrol.Client
 	applianceRootOwned bool
 	diode              protectedVMAttempt
 	workload           protectedVMAttempt
@@ -79,6 +81,7 @@ type protectedPair struct {
 	nativeMu           sync.Mutex // Acquisition, Create/Start, seals and final controls only.
 	// Attempts are retained evidence, not permission to replay controls.
 	admissionAttempt bool
+	admissionSealed  bool // Protected by nativeMu, set only on confirmed admission.
 	sealAttempt      [2]bool
 
 	// Startup owns this pending close until startupDone. Housekeeping can retry
@@ -92,9 +95,10 @@ type protectedPair struct {
 // before workload Start, then checks mediation and seals before sandbox creation.
 // Only the cloned workload receives a fresh pair-owned native timesync route;
 // pipe/device acquisition overlaps boot, with no sample/convergence handoff gate.
-// The explicitly selected Unikraft backend instead prepares its permanent
-// root, then gates a bounded workload Start on console readiness after Create.
-// That probe always returns an error and never reaches readiness or seals.
+// The measured protected Unikraft backend arms host relays before diode boot,
+// checks registered providers before workload Start and requires connected
+// services and backing admission before handoff. Unmarked Unikraft firmware
+// instead uses the console-gated Start probe, which never returns success.
 //
 // After owner allocation,
 // even an error returns the Pair: the caller must retain it, never ordinary-close
@@ -134,7 +138,7 @@ func startProtectedPair(parent context.Context, base *uvm.OptionsLCOW, config *C
 			return nil, err
 		}
 	} else {
-		// Only the protected Linux provider owns the root-facing log service.
+		// The protected Linux provider uses the ordinary VMGS service table.
 		// commonPairOptions may retain inherited slice storage; do not mutate it.
 		diode.ExtraVSockPorts = append(append([]uint32(nil), diode.ExtraVSockPorts...), guestresource.GCSRelayLogPort)
 	}
@@ -423,25 +427,7 @@ func (p *protectedPair) bootstrap(group string) error {
 		`until [ -f /run/sibling-exec/gcs-relay.ready ]; do sleep 0.1; done`); err != nil {
 		return err
 	}
-	if err := p.configure(setup); err != nil {
-		return err
-	}
-	shells, err := startPairShells(p.pair)
-	if err != nil {
-		return err
-	}
-	p.forwardMu.Lock()
-	if p.closing {
-		p.forwardMu.Unlock()
-		_ = shells.Close()
-		return context.Cause(p.ctx)
-	}
-	p.pair.interactiveCloser = shells
-	p.forwardMu.Unlock()
-	if err := p.checkServices(); err != nil {
-		return err
-	}
-	if err := p.seal(setup, -1, 0); err != nil {
+	if err := p.completeHandoff(setup); err != nil {
 		return err
 	}
 	// Each selected partition gets its own fresh allowance, not the remaining
@@ -471,13 +457,14 @@ func (p *protectedPair) bootstrap(group string) error {
 // owns partial acquisitions and all cleanup, regardless of which step fails.
 type protectedUnikraftSteps struct {
 	prepare, createDiode, startDiode, createWorkload, configureRelay, waitReady func(context.Context) error
+	armListeners, handoff                                                       func(context.Context) error // Full path only.
 	startWorkload                                                               func(context.Context) protectedStartOutcome
 }
 
 var errProtectedUnikraftBringUpOnly = errors.New("protected Unikraft bring-up only: workload Start returned successfully; no sandbox published")
 
-// run executes the probe's receipt-before-Import and readiness-before-Start
-// gates. A successful Start is still a terminal probe result, not a handoff.
+// run executes receipt-before-Import and readiness-before-workload-Start.
+// Only the full path can proceed from Start to the service and admission gates.
 func (s protectedUnikraftSteps) run(ctx context.Context, record func(string, error) error) error {
 	var diagnostics error
 	for _, step := range []struct {
@@ -486,11 +473,15 @@ func (s protectedUnikraftSteps) run(ctx context.Context, record func(string, err
 	}{
 		{"diode_prepare", s.prepare},
 		{"diode_create", s.createDiode},
+		{"diode_listeners", s.armListeners},
 		{"diode_start_and_storage_handshake", s.startDiode},
 		{"workload_create", s.createWorkload},
 		{"workload_gcs_relay", s.configureRelay},
 		{"provider_readiness", s.waitReady},
 	} {
+		if step.run == nil && step.phase == "diode_listeners" {
+			continue
+		}
 		if err := context.Cause(ctx); err != nil {
 			return errors.Join(fmt.Errorf("protected Unikraft before %s: %w", step.phase, err), diagnostics)
 		}
@@ -512,13 +503,23 @@ func (s protectedUnikraftSteps) run(ctx context.Context, record func(string, err
 	if outcome.err != nil {
 		return errors.Join(fmt.Errorf("protected Unikraft %s: %w", phase, outcome.err), diagnostics)
 	}
-	return errors.Join(errProtectedUnikraftBringUpOnly, diagnostics)
+	if s.handoff == nil {
+		return errors.Join(errProtectedUnikraftBringUpOnly, diagnostics)
+	}
+	if !outcome.called {
+		return errors.Join(errors.New("protected Unikraft workload Start was not dispatched"), diagnostics)
+	}
+	if err := errors.Join(context.Cause(ctx), diagnostics); err != nil {
+		return err
+	}
+	err := s.handoff(ctx)
+	return errors.Join(err, record("handoff", err))
 }
 
-// bootstrapUnikraft runs the appliance probe for bootstrap. Storage management
-// still uses the native export check in Start. Neither console nor control work
-// sits on the native receipt or termination boundary.
-func (p *protectedPair) bootstrapUnikraft(ctx context.Context) error {
+// bootstrapUnikraft uses the same native owner and boot export handshake for
+// both appliance profiles. Only measured protected firmware admits the full
+// relays and handoff; neither console nor control owns a native transition.
+func (p *protectedPair) bootstrapUnikraft(ctx context.Context) (result error) {
 	diodeID, workloadID := p.diode.options.ID, p.workload.options.ID
 	// The setup deadline can request native shutdown even if the storage/GCS
 	// call has not returned. A voluntary end of startup is not a timeout.
@@ -529,7 +530,12 @@ func (p *protectedPair) bootstrapUnikraft(ctx context.Context) error {
 	})
 	defer stopTimeout()
 	defer p.recordUnikraftBoot()
-	var storageControl providerState
+	var prepared *uvm.ProtectedApplianceRelays
+	defer func() {
+		if prepared != nil {
+			result = errors.Join(result, prepared.Close())
+		}
+	}()
 	steps := protectedUnikraftSteps{
 		// Prepare the root before arming the console or creating the diode;
 		// workload Create owns a different copy and cannot replace this disk.
@@ -559,7 +565,7 @@ func (p *protectedPair) bootstrapUnikraft(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			storageControl = control
+			p.unikraftControl = control
 			p.watchUnikraftService(control, "storage control")
 			return nil
 		},
@@ -574,24 +580,42 @@ func (p *protectedPair) bootstrapUnikraft(ctx context.Context) error {
 			return p.createUnikraftWorkload(ctx, create, disable)
 		},
 		configureRelay: p.configureGCSRelay,
-		// This is an ordering probe: readiness before Start is not established.
+		// Only the legacy probe uses markers alone to time its Start attempt.
 		waitReady: func(ctx context.Context) error {
 			ready, cancel := context.WithTimeout(ctx, protectedUnikraftReadyBudget)
 			defer cancel()
 			return p.pair.unikraftConsole.waitReady(ready)
 		},
-		// Attempt real protected Start, without Linux diode scripts, dummy
-		// services, application publication or any kind of seal.
+		// Enter the real native Start and installation-receipt boundary.
 		startWorkload: func(ctx context.Context) protectedStartOutcome {
 			select {
-			case <-storageControl.Done():
-				return protectedStartOutcome{err: fmt.Errorf("protected Unikraft storage control ended: %w", storageControl.Err())}
+			case <-p.unikraftControl.Done():
+				return protectedStartOutcome{err: fmt.Errorf("protected Unikraft storage control ended: %w", p.unikraftControl.Err())}
 			case <-p.pair.unikraftConsole.Done():
 				return protectedStartOutcome{err: fmt.Errorf("protected Unikraft console ended: %w", p.pair.unikraftConsole.Err())}
 			default:
 				return p.startWithNativeCompletion(ctx, &p.workload, p.log, p.workload.vm.StartWithNativeStartCompletion)
 			}
 		},
+	}
+	if p.fullUnikraft() {
+		// The diode can dial as soon as it boots, before workload Create is
+		// legal. Retain the listeners until Import permits their transfer.
+		steps.armListeners = func(ctx context.Context) error {
+			relays, listener, err := p.diode.vm.BindProtectedApplianceRelays()
+			if err != nil {
+				return err
+			}
+			prepared = relays
+			p.startUnikraftTimesync(ctx, listener)
+			return nil
+		}
+		// Transfer after Import's Create and before the workload can dial.
+		steps.configureRelay = func(context.Context) error {
+			return prepared.Attach(p.workload.vm)
+		}
+		steps.waitReady = p.waitUnikraftProviders
+		steps.handoff = p.handoffUnikraft
 	}
 	// Report each gate result with the same run and participant identities.
 	return steps.run(ctx, func(phase string, err error) error {
@@ -601,6 +625,87 @@ func (p *protectedPair) bootstrapUnikraft(ctx context.Context) error {
 		}
 		return nil
 	})
+}
+
+// fullUnikraft distinguishes measured protected services from the probe.
+func (p *protectedPair) fullUnikraft() bool {
+	return p.unikraft != nil && p.unikraft.Protected
+}
+
+const unikraftProviders = diodecontrol.GCSListener | diodecontrol.GCSRoot |
+	diodecontrol.LogListener | diodecontrol.LogRoot | diodecontrol.AttestReady |
+	diodecontrol.TimeRegistered | diodecontrol.TimeRoot
+
+// waitUnikraftProviders waits only for local providers and host-side root
+// endpoints. Neither a workload connection nor its native pipe can gate Start.
+func (p *protectedPair) waitUnikraftProviders(ctx context.Context) error {
+	ready, cancel := context.WithTimeout(ctx, protectedUnikraftReadyBudget)
+	defer cancel()
+	if err := p.waitUnikraftStatus(ready, unikraftProviders); err != nil {
+		return err
+	}
+	select {
+	case <-ready.Done():
+		return context.Cause(ready)
+	case <-p.timesync.rootConnected:
+		return context.Cause(ready)
+	}
+}
+
+// handoffUnikraft requires the native Start receipt, GCS bootstrap and host
+// log accept (already joined by Start), guest-side pairs and the actual native
+// time pipe before configuring storage/network and sealing backing admission.
+func (p *protectedPair) handoffUnikraft(ctx context.Context) error {
+	const connected = unikraftProviders | diodecontrol.GCSPeer | diodecontrol.LogPeer | diodecontrol.TimePeer
+	ready, cancel := context.WithTimeout(ctx, protectedUnikraftReadyBudget)
+	defer cancel()
+	if err := p.waitUnikraftStatus(ready, connected); err != nil {
+		return err
+	}
+	p.timesync.providerReady = true
+	if _, err := fmt.Fprintf(p.log, "unikraft phase=guest_service_pairs run=%s vm=%s\n",
+		p.config.RunID, p.workload.options.ID); err != nil {
+		return err
+	}
+	if err := p.timesync.waitReady(ready); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintf(p.log, "unikraft phase=native_time_pipe_connected run=%s vm=%s\n",
+		p.config.RunID, p.workload.options.ID)
+	if err != nil {
+		return err
+	}
+	if err := p.completeHandoff(ctx); err != nil {
+		return err
+	}
+	return p.checkServices()
+}
+
+// waitUnikraftStatus polls only the versioned local observations on the boot
+// management session. Required services are supervised via session closure;
+// established log loss is not a service health failure.
+func (p *protectedPair) waitUnikraftStatus(ctx context.Context, required uint32) error {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		flags, err := p.unikraftControl.ProtectedStatus(ctx)
+		if err != nil {
+			return fmt.Errorf("protected appliance status: %w", err)
+		}
+		if flags&diodecontrol.LogLost != 0 && flags&diodecontrol.LogPeer == 0 {
+			return errors.New("protected appliance logs closed before setup")
+		}
+		if flags&required == required {
+			return context.Cause(ctx)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("protected appliance status missing %#x: %w", required & ^flags, context.Cause(ctx))
+		case <-p.unikraftControl.Done():
+			return p.unikraftControl.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 // recordUnikraftBoot records an already captured guest marker without waiting
@@ -769,6 +874,10 @@ func (p *protectedPair) startWithNativeCompletion(ctx context.Context, v *protec
 	connectionTimeout := timeout.GCSConnectionTimeout
 	if v == &p.workload {
 		connectionTimeout = protectedPairGCSBudget
+		if p.fullUnikraft() {
+			// Native pipe acquisition overlaps Start without gating dispatch.
+			close(p.timesync.startPipe)
+		}
 	}
 	var gpa uint64
 	observed := false
@@ -822,6 +931,10 @@ func (p *protectedPair) startWithNativeCompletion(ctx context.Context, v *protec
 		return nil
 	})
 	if p.unikraft != nil {
+		if p.fullUnikraft() && err == nil && !observed {
+			p.backing.MarkUnknown()
+			err = errors.New("protected Unikraft native Start returned without installation evidence")
+		}
 		if observed && v == &p.diode && err != nil {
 			err = fmt.Errorf("Unikraft native storage handshake: %w", err)
 		}
@@ -955,6 +1068,11 @@ func (p *protectedPair) checkServices() error {
 		default:
 		}
 	}
+	if p.fullUnikraft() {
+		if err := errors.Join(p.unikraftControl.Err(), p.pair.unikraftConsole.Err()); err != nil {
+			return fmt.Errorf("protected appliance provider ended: %w", err)
+		}
+	}
 	if p.timesync == nil {
 		return errors.New("protected timesync service is missing")
 	}
@@ -976,8 +1094,20 @@ func (p *protectedPair) seal(ctx context.Context, index int, mask uint64) error 
 		if p.admissionAttempt {
 			return errors.New("protected admission seal already attempted")
 		}
+		if p.fullUnikraft() {
+			if err := p.checkServices(); err != nil {
+				return err
+			}
+			evidence := p.backing.Diagnostics()
+			if evidence.LeaseID == 0 || evidence.PageCount != p.config.SharedMemoryBytes/protectedPageBytes ||
+				evidence.InitializedPages != evidence.PageCount {
+				return errors.New("protected appliance admission requires the complete initialized backing")
+			}
+		}
 		p.admissionAttempt = true
-		return p.backing.SealAdmission(ctx)
+		err := p.backing.SealAdmission(ctx)
+		p.admissionSealed = err == nil
+		return err
 	} else {
 		if p.sealAttempt[index] {
 			return errors.New("protected partition seal already attempted")
@@ -992,9 +1122,9 @@ func (p *protectedPair) seal(ctx context.Context, index int, mask uint64) error 
 }
 
 // sealPartition checks live owner cancellation before commitment under forwardMu,
-// not the detached startup caller or one-attempt guards. Probe owners never
-// admit seals. Startup completion is observed
-// nonblockingly so a request cannot hold the lock needed to finish startup.
+// not the detached startup caller or one-attempt guards. Full appliances must
+// have confirmed backing admission; probe owners never admit seals. Startup
+// completion is observed nonblockingly to avoid blocking startup itself.
 // Committed execution has no cancellation or deadline: nativeMu retains the
 // VM/backing until the HCS wait observes actual completion, even on disconnect.
 func (p *protectedPair) sealPartition(role string, mask uint64) (string, error) {
@@ -1003,7 +1133,7 @@ func (p *protectedPair) sealPartition(role string, mask uint64) (string, error) 
 		v = &p.diode
 	}
 	id := v.options.ID
-	if p.unikraft != nil {
+	if p.unikraft != nil && !p.fullUnikraft() {
 		return id, &uvm.PartitionSealError{Err: errors.New("protected Unikraft bring-up does not admit partition seals")}
 	}
 	select {
@@ -1020,7 +1150,38 @@ func (p *protectedPair) sealPartition(role string, mask uint64) (string, error) 
 	if !ready || v.vm == nil {
 		return id, &uvm.PartitionSealError{Err: errors.New("protected owner is shutting down or has no live VM")}
 	}
+	if p.fullUnikraft() {
+		if !p.admissionSealed {
+			return id, &uvm.PartitionSealError{Err: errors.New("protected appliance backing admission is not sealed")}
+		}
+		if err := p.checkServices(); err != nil {
+			return id, &uvm.PartitionSealError{Err: err}
+		}
+	}
 	return v.vm.ID(), v.vm.SealPartition(ctx, mask)
+}
+
+// completeHandoff configures the live workload and installs owner endpoints
+// before sealing backing admission. Runtime partition seals are separate.
+func (p *protectedPair) completeHandoff(ctx context.Context) error {
+	if err := p.configure(ctx); err != nil {
+		return err
+	}
+	shells, err := startPairShells(p.pair)
+	if err != nil {
+		return err
+	}
+	p.forwardMu.Lock()
+	if p.closing {
+		p.forwardMu.Unlock()
+		return errors.Join(context.Cause(p.ctx), shells.Close())
+	}
+	p.pair.interactiveCloser = shells
+	p.forwardMu.Unlock()
+	if err := p.checkServices(); err != nil {
+		return err
+	}
+	return p.seal(ctx, -1, 0)
 }
 
 // protectedDiodeLinkCommand waits inside the foreground dependency process.
@@ -1046,34 +1207,57 @@ func (p *protectedPair) configure(ctx context.Context) error {
 	if err != nil || len(dns) == 0 {
 		return errors.Join(err, errors.New("protected workload requires host DNS resolvers"))
 	}
-	p.uplinkAttempt = true
-	uplink, cleanup, err := AttachUplink(ctx, p.diode.vm)
-	p.pair.uplinkCleanup = cleanup
+	var uplink *Uplink
+	var ctrl scsi.SiblingExportControl
+	ip, gateway, mac, provider := "10.200.0.2", "10.200.0.1", "", "linux"
+	var uplinkAddress string
+	if p.fullUnikraft() {
+		// The boot document already attached the appliance's real uplink.
+		// Its native management client owns the root and live export table.
+		network := p.unikraft.Network
+		ip, gateway, mac = network.Peer.String(), network.Provider.String(), network.PeerMAC.String()
+		uplinkAddress, provider, ctrl = network.Uplink.String(), "unikraft", p.unikraftControl
+	} else {
+		p.uplinkAttempt = true
+		var cleanup func() error
+		uplink, cleanup, err = AttachUplink(ctx, p.diode.vm)
+		p.pair.uplinkCleanup = cleanup
+		if err != nil {
+			return err
+		}
+		uplinkAddress = uplink.Address
+	}
+	device, err := p.configureNetwork(ctx, uplink, dns, ip, gateway, mac)
 	if err != nil {
 		return err
 	}
-	device, err := p.configureNetwork(ctx, uplink, dns)
-	if err != nil {
-		return err
-	}
-	if _, err := p.guest(ctx, &p.workload, `ping -c 2 -W 2 10.200.0.1`); err != nil {
+	if _, err := p.guest(ctx, &p.workload, `ping -c 2 -W 2 `+gateway); err != nil {
 		return err
 	}
 	if err := p.workload.vm.ConfigureSiblingNetworking(guestresource.LCOWNetworkAdapter{
 		ID: device, DNSServerList: strings.Join(dns, ","),
-		IPConfigs: []guestresource.LCOWIPConfig{{IPAddress: "10.200.0.2", PrefixLength: 30}},
-		Routes:    []guestresource.LCOWRoute{{DestinationPrefix: "0.0.0.0/0", NextHop: "10.200.0.1"}},
+		IPConfigs: []guestresource.LCOWIPConfig{{IPAddress: ip, PrefixLength: 30}},
+		Routes:    []guestresource.LCOWRoute{{DestinationPrefix: "0.0.0.0/0", NextHop: gateway}},
 	}); err != nil {
 		return err
 	}
-	// Export operations use the existing protocol with joined command drainage.
-	control := newExportControl(
-		// Export commands own ordinary guest/process references, not backing capabilities.
-		func(ctx context.Context, script string) (string, error) { return p.guest(ctx, &p.diode, script) })
-	if err := control.checkProvider(ctx); err != nil {
-		return err
+	if p.fullUnikraft() {
+		if len(p.config.PublishedTCPPorts) != 0 {
+			if err := p.unikraftControl.PublishTCPPorts(ctx, p.config.PublishedTCPPorts); err != nil {
+				return fmt.Errorf("publish protected Unikraft workload TCP ports: %w", err)
+			}
+		}
+	} else {
+		// Linux export commands borrow guest/process references, not backing.
+		control := newExportControl(func(ctx context.Context, script string) (string, error) {
+			return p.guest(ctx, &p.diode, script)
+		})
+		if err := control.checkProvider(ctx); err != nil {
+			return err
+		}
+		ctrl = control
 	}
-	backend, err := scsi.NewSiblingHostBackend(p.diode.vm.SCSIManager, p.diode.options.ID, control)
+	backend, err := scsi.NewSiblingHostBackend(p.diode.vm.SCSIManager, p.diode.options.ID, ctrl)
 	if err != nil {
 		return err
 	}
@@ -1081,7 +1265,7 @@ func (p *protectedPair) configure(ctx context.Context) error {
 		return err
 	}
 	if p.config.directory != "" {
-		metadata, err := newBenchmarkNetwork("10.200.0.2", uplink.Address, "linux", p.workload.vm.ID(), p.diode.vm.ID())
+		metadata, err := newBenchmarkNetwork(ip, uplinkAddress, provider, p.workload.vm.ID(), p.diode.vm.ID())
 		if err != nil {
 			return err
 		}
@@ -1108,12 +1292,12 @@ func (p *Pair) Stop() {
 
 var protectedOwners = struct {
 	sync.Mutex
-	shutdown          bool
-	pairs             map[*protectedPair]struct{}
-	probeHousekeeping map[*protectedPair]struct{}
+	shutdown              bool
+	pairs                 map[*protectedPair]struct{}
+	applianceHousekeeping map[*protectedPair]struct{}
 }{
-	pairs:             make(map[*protectedPair]struct{}),
-	probeHousekeeping: make(map[*protectedPair]struct{}),
+	pairs:                 make(map[*protectedPair]struct{}),
+	applianceHousekeeping: make(map[*protectedPair]struct{}),
 }
 
 // registerProtectedPair races atomically with shim shutdown, before effects.
@@ -1128,7 +1312,7 @@ func registerProtectedPair(p *protectedPair) error {
 }
 
 // PrepareProtectedShutdown refuses shim exit while native ownership remains
-// unresolved or a released probe still owes receipt publication or cleanup.
+// unresolved or a released appliance still owes receipt publication or cleanup.
 func PrepareProtectedShutdown() error {
 	protectedOwners.Lock()
 	defer protectedOwners.Unlock()
@@ -1145,8 +1329,8 @@ func protectedShutdownBlocker() error {
 	if len(protectedOwners.pairs) != 0 {
 		return fmt.Errorf("%d protected pair owners remain live or incomplete; retain shim and prepared inputs", len(protectedOwners.pairs))
 	}
-	if len(protectedOwners.probeHousekeeping) != 0 {
-		return fmt.Errorf("%d protected Unikraft probes still publishing receipts or cleaning up; retain shim", len(protectedOwners.probeHousekeeping))
+	if len(protectedOwners.applianceHousekeeping) != 0 {
+		return fmt.Errorf("%d protected Unikraft owners still publishing receipts or cleaning up; retain shim", len(protectedOwners.applianceHousekeeping))
 	}
 	return nil
 }
@@ -1187,12 +1371,12 @@ func (p *protectedPair) close() error {
 	if nativeErr != nil {
 		return fmt.Errorf("protected native cleanup incomplete; retain backing owner and prepared inputs: %w", nativeErr)
 	}
-	// Native ownership ends here. Atomically replace probe ownership with an
+	// Native ownership ends here. Atomically replace appliance ownership with an
 	// orderly shutdown hold; it grants no authority over the released backing.
 	protectedOwners.Lock()
 	delete(protectedOwners.pairs, p)
 	if p.unikraft != nil {
-		protectedOwners.probeHousekeeping[p] = struct{}{}
+		protectedOwners.applianceHousekeeping[p] = struct{}{}
 	}
 	protectedOwners.Unlock()
 	// Native authority is finished. Release its lock before publication or any
@@ -1208,7 +1392,7 @@ func (p *protectedPair) close() error {
 		p.cleanup()
 		if p.unikraft != nil {
 			protectedOwners.Lock()
-			delete(protectedOwners.probeHousekeeping, p)
+			delete(protectedOwners.applianceHousekeeping, p)
 			protectedOwners.Unlock()
 		}
 	}()
@@ -1278,9 +1462,14 @@ func (p *protectedPair) cleanup() {
 		log.G(ctx).WithError(result).Warn("protected backing released with housekeeping warnings")
 	}
 	if p.log != nil {
+		var stopLogErr error
+		if p.fullUnikraft() {
+			_, stopLogErr = fmt.Fprintf(p.log, "owner stop run=%s workload=%s diode=%s cause=%v\n",
+				p.config.RunID, p.workload.options.ID, p.diode.options.ID, context.Cause(p.ctx))
+		}
 		_, err := fmt.Fprintf(p.log, "cleanup run=%s workload=%s diode=%s error=%v\n",
 			p.config.RunID, p.workload.options.ID, p.diode.options.ID, result)
-		if logErr := errors.Join(err, p.log.Close()); logErr != nil {
+		if logErr := errors.Join(stopLogErr, err, p.log.Close()); logErr != nil {
 			log.G(ctx).WithError(logErr).Warn("protected cleanup log could not be completed")
 		}
 	}
@@ -1337,19 +1526,21 @@ func (p *protectedPair) publishReceipt() error {
 	return os.Link(file.Name(), p.config.CleanupReceiptPath)
 }
 
-// configureNetwork overlaps carrier waits on both guests, then joins both
-// commands before returning the actual workload peer identity.
-func (p *protectedPair) configureNetwork(ctx context.Context, uplink *Uplink, dns []string) (string, error) {
+// configureNetwork overlaps Linux carrier waits on both guests. For the
+// appliance, only the workload needs a command; the peer MAC is from the manifest.
+func (p *protectedPair) configureNetwork(ctx context.Context, uplink *Uplink, dns []string, ip, gateway, mac string) (string, error) {
 	group, ctx := errgroup.WithContext(ctx)
 	var device string
 	// Provider creation and carrier checks may await workload NIC configuration.
-	group.Go(func() error {
-		_, err := p.guest(ctx, &p.diode, protectedDiodeNetworkCommand(uplink, p.config.PublishedTCPPorts...))
-		return err
-	})
+	if !p.fullUnikraft() {
+		group.Go(func() error {
+			_, err := p.guest(ctx, &p.diode, protectedDiodeNetworkCommand(uplink, p.config.PublishedTCPPorts...))
+			return err
+		})
+	}
 	// The workload can discover its NIC only after the provider starts.
 	group.Go(func() error {
-		command := workloadNICDiscoveryCommand("", true)
+		command := workloadNICDiscoveryCommand(mac, true)
 		output, err := p.guest(ctx, &p.workload, command)
 		if err != nil {
 			return err
@@ -1358,7 +1549,7 @@ func (p *protectedPair) configureNetwork(ctx context.Context, uplink *Uplink, dn
 		if !guestresource.IsSiblingVMBusDeviceID(device) {
 			return fmt.Errorf("protected workload has invalid peer NIC %q", device)
 		}
-		_, err = p.guest(ctx, &p.workload, protectedWorkloadNetworkCommand(device, dns))
+		_, err = p.guest(ctx, &p.workload, protectedWorkloadNetworkCommand(device, dns, ip, gateway))
 		return err
 	})
 	err := group.Wait()
@@ -1396,12 +1587,12 @@ func protectedDiodeNetworkCommand(uplink *Uplink, ports ...uint16) string {
 // protectedWorkloadNetworkCommand applies the discovered stock peer NIC only.
 // It checks the resulting route, read-only root and DNS file, including the
 // existing bind/overlay strategy when /etc is immutable.
-func protectedWorkloadNetworkCommand(device string, dns []string) string {
+func protectedWorkloadNetworkCommand(device string, dns []string, ip, gateway string) string {
 	command := `nic=; for p in /sys/class/net/*; do d=$(readlink -f "$p/device" 2>/dev/null || true); ` +
 		`[ "${d##*/}" != ` + Quote(device) + ` ] || nic=${p##*/}; done; [ -n "$nic" ]; ` +
 		`if [ "$nic" != dvsc0 ]; then ip link set "$nic" name dvsc0; fi; ` +
-		`ip addr add 10.200.0.2/30 dev dvsc0; ip link set dvsc0 up; ` +
-		`ip route replace default via 10.200.0.1 dev dvsc0; ` +
+		`ip addr add ` + ip + `/30 dev dvsc0; ip link set dvsc0 up; ` +
+		`ip route replace default via ` + gateway + ` dev dvsc0; ` +
 		`printf 'nameserver %s\n' ` + strings.Join(dns, " ") + ` >/run/resolv.conf; ` +
 		`if cp /run/resolv.conf /etc/resolv.conf 2>/dev/null; then :; ` +
 		`elif [ -e /etc/resolv.conf ]; then mount --bind /run/resolv.conf /etc/resolv.conf; ` +
@@ -1412,8 +1603,8 @@ func protectedWorkloadNetworkCommand(device string, dns []string) string {
 	}
 	return command +
 		`until [ "$(cat /sys/class/net/dvsc0/carrier)" = 1 ]; do sleep 0.1; done; ` +
-		`ip route show default | grep -q 'via 10.200.0.1 dev dvsc0'; ` +
-		`ip -4 addr show dev dvsc0 | grep -qF '10.200.0.2/30'; ` +
+		`ip route show default | grep -qF 'via ` + gateway + ` dev dvsc0'; ` +
+		`ip -4 addr show dev dvsc0 | grep -qF '` + ip + `/30'; ` +
 		`awk '$2=="/" {found=1; if ($4 !~ /(^|,)ro(,|$)/) exit 1} END {if (!found) exit 1}' /proc/mounts; ` +
 		`test -x /usr/bin/ahv-guest-ctl`
 }

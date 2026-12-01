@@ -33,7 +33,8 @@ import (
 // RunID and CleanupReceiptPath identify the one final S3 cleanup result; early/late
 // AHV selection is already encoded in prepared boot inputs, not another shim flag.
 // The protected Linux profile acquires interactive endpoints before sealing.
-// ProtectedShared with UnikraftPackage selects an error-only bring-up probe.
+// ProtectedShared with UnikraftPackage selects the full owner only with the
+// measured aegis_protected=1 selector; unmarked firmware remains probe-only.
 // PageMetadataOutputPath optionally exports an existing local directory writable
 // only to the protected diode; preflight validates the filesystem destination.
 // WorkloadVmbusNoRp is an optional, default-off native workload-only request.
@@ -154,7 +155,7 @@ func decodeConfig(reader io.Reader) (*Config, error) {
 		}
 		if config.UnikraftPackage != "" && (!config.WorkloadVmbusNoRp ||
 			config.PageMetadataOutputPath != "" || config.DiodePartitionSealMask != nil || config.WorkloadPartitionSealMask != nil) {
-			return nil, errors.New("protected Unikraft bring-up requires workload_vmbus_no_rp and does not support page export or startup partition masks")
+			return nil, errors.New("protected Unikraft requires workload_vmbus_no_rp and does not support page export or startup partition masks")
 		}
 	} else if config.DiodePartitionSealMask != nil || config.WorkloadPartitionSealMask != nil ||
 		config.RunID != "" || config.CleanupReceiptPath != "" {

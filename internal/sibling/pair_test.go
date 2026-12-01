@@ -574,6 +574,8 @@ func TestPairBootstrapShellSyntax(t *testing.T) {
 		diodeBootstrapCommand(&Uplink{Address: "172.31.250.2/24", Gateway: UplinkGateway}, true),
 		demoToolsStage + workloadNICCommand(),
 		workloadNICCommand(),
+		workloadNICDiscoveryCommand("02:00:00:00:01:02", true),
+		protectedWorkloadNetworkCommand("bus1-relid2", []string{"192.0.2.1"}, "10.40.0.2", "10.40.0.1"),
 		resolve + `printf '%s\n' "1 0 42 $storage_dev" >` + exportParameters + "export_add",
 	} {
 		if out, err := exec.Command(shell, "--exec", "/bin/sh", "-n", "-c", script).CombinedOutput(); err != nil {

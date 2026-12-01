@@ -93,8 +93,8 @@ type ownedUnikraftConsole struct {
 	closeErr  error
 }
 
-// newOwnedUnikraftConsole captures a single connection. A protected probe uses
-// exclusive creation so a stale or competing log is never overwritten.
+// newOwnedUnikraftConsole captures a single connection. Protected owners use
+// exclusive creation so a stale or competing run log is never overwritten.
 func newOwnedUnikraftConsole(pipe, directory, idle string, exclusive bool) (*ownedUnikraftConsole, error) {
 	listener, err := winio.ListenPipe(pipe, &winio.PipeConfig{
 		SecurityDescriptor: "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)",

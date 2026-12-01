@@ -6,10 +6,12 @@ import (
 	"errors"
 	"io"
 	"net"
+	"reflect"
 	"testing"
 
 	"github.com/Microsoft/go-winio"
 	"github.com/Microsoft/go-winio/pkg/guid"
+	"github.com/Microsoft/hcsshim/internal/diodecontrol"
 	"github.com/Microsoft/hcsshim/internal/protocol/guestresource"
 )
 
@@ -185,5 +187,79 @@ func TestGCSRelayFailuresDoNotSelectFallback(t *testing.T) {
 		if failClose && !relayed.closed {
 			t.Fatal("failed direct listener closure leaked relay listener")
 		}
+	}
+}
+
+// TestGCSLogRelayProtectedPrebind verifies that the full appliance can dial
+// before workload Create. Partial prebind is unwound, and a transferred log
+// socket closes on consumer completion without touching workload control.
+func TestGCSLogRelayProtectedPrebind(t *testing.T) {
+	for _, fail := range []uint32{guestresource.GCSRelayControlPort, guestresource.GCSRelayLogPort, diodecontrol.TimesyncPort, 0} {
+		diode := &UtilityVM{
+			operatingSystem: "linux", runtimeID: guid.GUID{Data1: 4},
+			applianceControlListener: &relayTestListener{},
+			createOpts: &OptionsLCOW{Appliance: &LCOWApplianceOptions{
+				ProtectedServices: true, NativeStorageControl: true,
+			}},
+		}
+		sockets := map[uint32]*relayTestListener{}
+		var ports []uint32
+		failure := errors.New("fixture prebind failure")
+		// Record binding order and inject the selected primitive listener error.
+		relays, timeListener, err := diode.bindProtectedApplianceRelays(func(address *winio.HvsockAddr) (net.Listener, error) {
+			port := address.ServiceID.Data1
+			if address.VMID != diode.runtimeID || address.ServiceID != winio.VsockServiceID(port) {
+				t.Fatalf("wrong protected root service identity: %v", address)
+			}
+			ports = append(ports, port)
+			if fail == port {
+				return nil, failure
+			}
+			listener := &relayTestListener{}
+			sockets[port] = listener
+			return listener, nil
+		})
+		if fail != 0 {
+			if !errors.Is(err, failure) || relays != nil || timeListener != nil {
+				t.Fatalf("failed prebind published relay state: %v", err)
+			}
+			for port, socket := range sockets {
+				if !socket.closed {
+					t.Fatalf("partial prebind leaked %#x", port)
+				}
+			}
+			continue
+		}
+		if err != nil || !reflect.DeepEqual(ports, []uint32{
+			guestresource.GCSRelayControlPort, guestresource.GCSRelayLogPort, diodecontrol.TimesyncPort,
+		}) || timeListener != sockets[diodecontrol.TimesyncPort] {
+			t.Fatalf("incorrect preboot relay ports: %v, %v", ports, err)
+		}
+		wire, peer := net.Pipe()
+		defer wire.Close()
+		defer peer.Close()
+		directControl, directLog := &relayTestListener{}, &relayTestListener{}
+		consumed := false
+		workload := &UtilityVM{operatingSystem: "linux", gcListener: directControl,
+			outputListener: directLog, outputProcessingDone: make(chan struct{}),
+			// A completed consumer owns only the workload log reader.
+			outputHandler: func(reader io.Reader) { consumed = reader == wire },
+		}
+		if err := relays.Attach(workload); err != nil {
+			t.Fatal(err)
+		}
+		if err := relays.Close(); err != nil {
+			t.Fatal(err)
+		}
+		workload.outputHandler(wire)
+		if _, err := peer.Write([]byte("logs ended")); !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("completed log consumer did not close its leg: %v", err)
+		}
+		control, logs := sockets[guestresource.GCSRelayControlPort], sockets[guestresource.GCSRelayLogPort]
+		if !consumed || !directControl.closed || !directLog.closed || control.closed ||
+			logs.closed || workload.gcListener != control || workload.gcIoListen == nil {
+			t.Fatal("transfer or log completion changed control ownership")
+		}
+		_ = timeListener.Close()
 	}
 }

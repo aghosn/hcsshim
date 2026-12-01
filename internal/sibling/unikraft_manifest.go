@@ -34,6 +34,7 @@ type UnikraftConfig struct {
 	Network     *UnikraftNetwork
 	GCSRelay    bool
 	LiveStorage bool
+	Protected   bool // Measured aegis_protected=1 selector, not host readiness.
 }
 
 // ParseUnikraftManifest reads the authored IGVM input, not runtime overrides.
@@ -99,7 +100,7 @@ func ParseUnikraftManifest(reader io.Reader) (*UnikraftConfig, error) {
 	for _, selection := range []struct {
 		name   string
 		target *bool
-	}{{"gcs_relay", &cfg.GCSRelay}, {"live_storage", &cfg.LiveStorage}} {
+	}{{"gcs_relay", &cfg.GCSRelay}, {"live_storage", &cfg.LiveStorage}, {"aegis_protected", &cfg.Protected}} {
 		value := take(selection.name)
 		if value != "" && value != "0" && value != "1" {
 			return nil, fmt.Errorf("unikraft %s must be 0 or 1", selection.name)
@@ -186,6 +187,9 @@ func ParseUnikraftManifest(reader io.Reader) (*UnikraftConfig, error) {
 	if cfg.LiveStorage && len(cfg.LUNs) == 0 ||
 		cfg.GCSRelay && (!cfg.LiveStorage || cfg.Network == nil) {
 		return nil, errors.New("unikraft container services require live storage, boot exports and networking")
+	}
+	if cfg.Protected && !cfg.GCSRelay {
+		return nil, errors.New("aegis_protected=1 requires mediated GCS")
 	}
 	return cfg, nil
 }

@@ -3,10 +3,13 @@
 package sibling
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -16,8 +19,10 @@ import (
 
 	"github.com/Microsoft/go-winio"
 	"github.com/Microsoft/go-winio/pkg/guid"
+	"github.com/Microsoft/hcsshim/internal/diodecontrol"
 	hcsschema "github.com/Microsoft/hcsshim/internal/hcs/schema2"
 	"github.com/Microsoft/hcsshim/internal/protocol/guestrequest"
+	"github.com/Microsoft/hcsshim/internal/timesync"
 	"github.com/Microsoft/hcsshim/internal/uvm"
 	"github.com/Microsoft/hcsshim/internal/vm/vmutils"
 )
@@ -91,6 +96,86 @@ func TestOwnedUnikraftPrebootRootAndNoDiodeGCS(t *testing.T) {
 	guests := pairShellGuests(&Pair{Workload: new(uvm.UtilityVM), Diode: new(uvm.UtilityVM), unikraft: true})
 	if len(guests) != 1 || guests[0].name != "workload" {
 		t.Fatal("native appliance attempted to expose a GCS shell")
+	}
+}
+
+// TestProtectedSharedOwnedUnikraftFirmwareSelection distinguishes the measured
+// full profile from the old probe. Ordinary options and missing log forwarding
+// must not silently activate the new service table.
+func TestProtectedSharedOwnedUnikraftFirmwareSelection(t *testing.T) {
+	const selected = " libukbus_vmbus.aegis_protected=1"
+	parameters := ownedUnikraftParameters() + " libukbus_vmbus.gcs_relay=1"
+	for _, sel := range []string{"", selected, selected + selected, " --" + selected, " libukbus_vmbus.aegis_protected=2"} {
+		config := ownedUnikraftFixture(t, parameters+sel, 32768)
+		config.MediateGCS = true
+		if sel != "" {
+			if _, err := loadOwnedUnikraft(config); err == nil {
+				t.Fatal("ordinary options selected protected-only firmware")
+			}
+		}
+		config.ProtectedShared, config.WorkloadVmbusNoRp, config.Interactive = true, true, true
+		cfg, err := loadOwnedUnikraft(config)
+		if sel != "" && sel != selected {
+			if err == nil {
+				t.Fatalf("accepted malformed measured selector %q", sel)
+			}
+			continue
+		}
+		if err != nil || cfg.Protected != (sel == selected) {
+			t.Fatalf("wrong appliance selection: %+v, %v", cfg, err)
+		}
+		base := testOptions()
+		workload, diode, err := commonPairOptions(base, config, "group")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := configureOwnedUnikraft(workload, diode, config, cfg, "unique-pair", `C:\fixture\root.vhd`); err != nil {
+			t.Fatal(err)
+		}
+		if diode.Appliance.ProtectedServices != cfg.Protected || diode.UseGuestConnection ||
+			!workload.WorkloadVmbusNoRp || diode.WorkloadVmbusNoRp {
+			t.Fatal("firmware selection changed participant roles")
+		}
+		if cfg.Protected {
+			workload.ForwardStdout, workload.ForwardStderr = false, false
+			if err := configureOwnedUnikraft(workload, diode, config, cfg, "unique-pair", ""); err == nil {
+				t.Fatal("full profile admitted without a workload log consumer")
+			}
+		}
+	}
+}
+
+// TestProtectedSharedOwnedUnikraftBackingAdmission leaves the owner unsealable
+// when host time is absent, initialization is incomplete, or native progress
+// is unknown. A guest readiness result alone cannot create a sealed owner.
+func TestProtectedSharedOwnedUnikraftBackingAdmission(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	config := workloadVmbusNoRpConfigFixture()
+	p := &protectedPair{
+		config: config, unikraft: &UnikraftConfig{Protected: true},
+		unikraftControl: &diodecontrol.Client{},
+		pair:            &Pair{unikraftConsole: &ownedUnikraftConsole{done: make(chan struct{})}},
+		ctx:             ctx, cancel: cancel, startupParent: ctx,
+		backing: &ProtectedBacking{size: config.SharedMemoryBytes, pages: config.SharedMemoryBytes / protectedPageBytes},
+	}
+	p.timesync = &pairTimesync{pair: p, connected: make(chan struct{}), providerReady: true}
+	if err := p.seal(ctx, -1, 0); err == nil || !strings.Contains(err.Error(), "pipe is not connected") || p.admissionAttempt {
+		t.Fatalf("admission dispatched before native pipe readiness: %v", err)
+	}
+	close(p.timesync.connected)
+	if err := p.seal(ctx, -1, 0); err == nil || !strings.Contains(err.Error(), "complete initialized backing") || p.admissionAttempt {
+		t.Fatalf("admission dispatched without native initialization: %v", err)
+	}
+	receipt := &hcsschema.ProtectedSharedRegionInfo{
+		Version: 2, LeaseId: 7, PageCount: 8192, InitializedPages: 8192, Prepared: true, Installed: true,
+	}
+	if err := p.backing.ObserveStartup(receipt); err != nil {
+		t.Fatal(err)
+	}
+	p.backing.MarkUnknown()
+	if err := p.seal(ctx, -1, 0); err == nil || !strings.Contains(err.Error(), "unknown progress") || p.admissionSealed {
+		t.Fatalf("uncertain native state became an admission seal: %v", err)
 	}
 }
 
@@ -556,6 +641,194 @@ func TestProtectedSharedOwnedUnikraftProbe(t *testing.T) {
 	}
 }
 
+// TestProtectedSharedOwnedUnikraftHandoff injects failures at the existing
+// startup phases. Only a native Start result followed by successful post-Start
+// checks and backing admission may return a live owner.
+func TestProtectedSharedOwnedUnikraftHandoff(t *testing.T) {
+	phases := []string{"diode_prepare", "diode_create", "diode_listeners",
+		"diode_start_and_storage_handshake", "workload_create", "workload_gcs_relay",
+		"provider_readiness", "workload_start_result", "handoff"}
+	for _, fail := range append(append([]string{}, phases...), "") {
+		failure := errors.New("fixture phase failed")
+		var got []string
+		// Supply each existing callback with the same per-phase error source.
+		step := func(phase string) func(context.Context) error {
+			// A failure is observed only when the owner reaches this phase.
+			return func(context.Context) error {
+				if phase == fail {
+					return failure
+				}
+				return nil
+			}
+		}
+		steps := protectedUnikraftSteps{
+			prepare: step(phases[0]), createDiode: step(phases[1]), armListeners: step(phases[2]),
+			startDiode: step(phases[3]), createWorkload: step(phases[4]), configureRelay: step(phases[5]),
+			waitReady: step(phases[6]), handoff: step(phases[8]),
+			// Model successful native dispatch independently of final handoff.
+			startWorkload: func(ctx context.Context) protectedStartOutcome {
+				return protectedStartOutcome{called: true, err: step(phases[7])(ctx)}
+			},
+		}
+		// Record only phases actually attempted by the owner sequence.
+		err := steps.run(context.Background(), func(phase string, _ error) error {
+			got = append(got, phase)
+			return nil
+		})
+		if fail != "" {
+			if !errors.Is(err, failure) || len(got) == 0 || got[len(got)-1] != fail || !reflect.DeepEqual(got, phases[:len(got)]) {
+				t.Fatalf("failed %s, advanced or misclassified: %v, %v", fail, got, err)
+			}
+		} else if err != nil || !reflect.DeepEqual(got, phases) {
+			t.Fatalf("full setup did not hand off: %v, %v", got, err)
+		}
+	}
+}
+
+// TestProtectedSharedOwnedUnikraftTimesync forwards the accepted C fixture's
+// negotiation bytes through a real Windows message pipe and a stream socket.
+// The two connection milestones are independent. Malformed diode records or
+// native pipe EOF must stop the owner and interrupt the other pump.
+func TestProtectedSharedOwnedUnikraftTimesync(t *testing.T) {
+	for _, lost := range []string{"bad-response", "native-pipe"} {
+		// Isolate each accepted transport and its terminal cause.
+		t.Run(lost, func(t *testing.T) {
+			ctx, stop := context.WithCancelCause(context.Background())
+			setup, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			id, err := guid.NewV4()
+			if err != nil {
+				t.Fatal(err)
+			}
+			pair := &Pair{done: make(chan struct{})}
+			p := &protectedPair{pair: pair, ctx: ctx, cancel: stop}
+			p.workload.options = testOptions()
+			p.workload.options.TimesyncRelayID = &id
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.startUnikraftTimesync(setup, listener)
+			defer func() {
+				p.stop(nil)
+				_ = p.timesync.join()
+			}()
+			peer, err := net.DialTimeout("tcp", listener.Addr().String(), 2*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			_ = peer.SetDeadline(time.Now().Add(4 * time.Second))
+			select {
+			case <-p.timesync.rootConnected:
+			case <-setup.Done():
+				t.Fatal("appliance socket was not accepted", context.Cause(setup))
+			}
+			select {
+			case <-p.timesync.connected:
+				t.Fatal("root observation was used as native pipe readiness")
+			default:
+			}
+			native, err := winio.ListenPipe(`\\.\pipe\hcs-timesync-`+strings.ToLower(id.String()), &winio.PipeConfig{MessageMode: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer native.Close()
+			// Allow native acquisition at the workload Start gate.
+			close(p.timesync.startPipe)
+			abortAccept := context.AfterFunc(setup, func() { _ = native.Close() })
+			producer, err := native.Accept()
+			abortAccept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer producer.Close()
+			_ = producer.SetDeadline(time.Now().Add(4 * time.Second))
+			p.timesync.providerReady = true
+			if err := p.timesync.waitReady(setup); err != nil {
+				t.Fatal(err)
+			}
+
+			request := [36]byte{10: 16, 16: 0xa1, 17: 3, 20: 1, 22: 1, 28: 3, 32: 4}
+			if err := timesync.WriteRecord(producer, request[:], timesync.Request); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := timesync.ReadRecord(peer, timesync.Request); err != nil || !bytes.Equal(got, request[:]) {
+				t.Fatalf("native negotiation request changed: %x %v", got, err)
+			}
+			response := request
+			response[17] = 5
+			if _, err := peer.Write(response[:3]); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := peer.Write(append(response[3:], response[:]...)); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 2; i++ {
+				var record [64]byte
+				n, err := producer.Read(record[:])
+				if err != nil || !bytes.Equal(record[:n], response[:]) {
+					t.Fatalf("response %d was not an intact native pipe message: %x %v", i, record[:n], err)
+				}
+			}
+			if lost == "native-pipe" {
+				_ = producer.Close()
+			} else if _, err := peer.Write(request[:]); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-pair.done:
+				<-ctx.Done()
+				if err := context.Cause(ctx); err == nil || !strings.Contains(err.Error(), "protected timesync") {
+					t.Fatalf("unexpected owner stop cause: %v", err)
+				}
+			case <-setup.Done():
+				t.Fatal("time transport failure did not stop the owner")
+			}
+		})
+	}
+}
+
+// TestProtectedSharedOwnedUnikraftSealControl verifies that the full diode's
+// existing role pipe handles explicit zero without starting a guest shell.
+// Missing backing admission still rejects before native partition dispatch.
+func TestProtectedSharedOwnedUnikraftSealControl(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pair := &Pair{unikraft: true, Diode: new(uvm.UtilityVM), Workload: new(uvm.UtilityVM)}
+	p := &protectedPair{pair: pair, unikraft: &UnikraftConfig{Protected: true}, ctx: ctx, startupDone: make(chan struct{})}
+	diodeOptions := testOptions()
+	diodeOptions.ID = "sandbox@vm-diode"
+	p.diode = protectedVMAttempt{vm: pair.Diode, options: diodeOptions}
+	pair.protected = p
+	close(p.startupDone)
+	guests := pairShellGuests(pair)
+	if len(guests) != 2 || guests[0].vm != pair.Workload || guests[1].name != "diode" || guests[1].vm != nil {
+		t.Fatal("full profile did not preserve workload-only guest attach")
+	}
+	client, server := net.Pipe()
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(4 * time.Second))
+	// Drive the existing role-bound handler without an HCS operation.
+	go func() {
+		defer server.Close()
+		servePairShellControl(ctx, nil, "diode", server, true, func(mask uint64) (string, error) {
+			return pair.SealPartition("diode", mask)
+		})
+	}()
+	var request [9]byte
+	request[0] = partitionSealVersion
+	binary.LittleEndian.PutUint64(request[1:], 0)
+	if err := writeSealFrame(client, request[:]); err != nil {
+		t.Fatal(err)
+	}
+	result, err := readPartitionSealResult(client, "diode", 0)
+	if err != nil || result.Dispatched || result.Outcome != "rejected" || result.VMID != p.diode.options.ID ||
+		!strings.Contains(result.Error, "backing admission") {
+		t.Fatalf("control did not retain the exact role/VM and reject an unsealed backing: %+v %v", result, err)
+	}
+}
+
 // TestProtectedSharedOwnedUnikraftEntropy closes the listener on successful
 // Create, even if cancellation or a failed relay bind prevents Start. A close
 // failure is preserved and leaves the listener owned for a housekeeping retry.
@@ -856,7 +1129,10 @@ func TestProtectedSharedOwnedUnikraftBootCopyCleanup(t *testing.T) {
 // without HCS. Pending housekeeping cannot gate a truthful release but must
 // prevent orderly shim exit. An unobservable Create still denies release.
 func TestProtectedSharedOwnedUnikraftCleanup(t *testing.T) {
-	for _, unobservable := range []bool{false, true} {
+	for _, profile := range []struct{ unobservable, full bool }{
+		{false, false}, {true, false}, {false, true}, {true, true},
+	} {
+		unobservable := profile.unobservable
 		dir := t.TempDir()
 		base := testOptions()
 		base.BundleDirectory = dir
@@ -896,7 +1172,7 @@ func TestProtectedSharedOwnedUnikraftCleanup(t *testing.T) {
 				<-resumeHousekeeping
 				return nil
 			}}
-		p := &protectedPair{pair: pair, config: config, unikraft: &UnikraftConfig{}, applianceRootOwned: unobservable, ctx: ctx, cancel: cancel,
+		p := &protectedPair{pair: pair, config: config, unikraft: &UnikraftConfig{Protected: profile.full}, applianceRootOwned: unobservable, ctx: ctx, cancel: cancel,
 			watchCtx: watch, stopWatch: stopWatch, startupDone: make(chan struct{}),
 			diode: protectedVMAttempt{options: base, createAttempt: unobservable, bundleOwned: unobservable}, workload: protectedVMAttempt{options: base},
 		}
@@ -950,10 +1226,10 @@ func TestProtectedSharedOwnedUnikraftCleanup(t *testing.T) {
 				t.Error("native ownership remained registered after release")
 			}
 			if blocker == nil {
-				t.Fatal("probe housekeeping did not retain an orderly shutdown hold")
+				t.Fatal("appliance housekeeping did not retain an orderly shutdown hold")
 			}
-			if err := PrepareProtectedShutdown(); err == nil || !strings.Contains(err.Error(), "probes still publishing receipts or cleaning up") {
-				t.Errorf("orderly shutdown was not refused by probe housekeeping: %v", err)
+			if err := PrepareProtectedShutdown(); err == nil || !strings.Contains(err.Error(), "owners still publishing receipts or cleaning up") {
+				t.Errorf("orderly shutdown was not refused by appliance housekeeping: %v", err)
 			}
 			close(resumeHousekeeping)
 			// Check the same shutdown guard without committing process-wide

@@ -33,11 +33,15 @@ type pairTimesync struct {
 	output        *io.PipeWriter
 	connected     chan struct{}
 	processExited chan struct{}
-	providerReady bool // Published by bootstrap before seal/handoff checks.
+	rootConnected chan struct{} // Appliance socket accepted, independent of the native pipe.
+	startPipe     chan struct{} // Appliance workload Start gate passed.
+	providerReady bool          // Published by bootstrap before seal/handoff checks.
 	workers       sync.WaitGroup
 	waitErr       error // Read only after workers join.
 	mu            sync.Mutex
 	conn          net.Conn
+	listener      net.Listener
+	peer          net.Conn
 	closed        bool
 }
 
@@ -152,9 +156,61 @@ func (p *protectedPair) startTimesync(setup context.Context) error {
 	go func() {
 		defer t.workers.Done()
 		defer cancelAcquire()
-		t.bridge(acquire)
+		t.bridge(acquire, t.requests, t.responses)
 	}()
 	return nil
+}
+
+// startUnikraftTimesync owns the prebound diode listener. It accepts the
+// appliance leg immediately, but the native pipe belongs to workload Start.
+func (p *protectedPair) startUnikraftTimesync(setup context.Context, listener net.Listener) {
+	t := &pairTimesync{
+		pair: p, listener: listener, connected: make(chan struct{}),
+		rootConnected: make(chan struct{}), startPipe: make(chan struct{}),
+	}
+	p.timesync = t
+	t.workers.Add(2)
+	// Pair cancellation interrupts both acquisition and established I/O.
+	go func() {
+		defer t.workers.Done()
+		<-p.ctx.Done()
+		t.stopIO()
+	}()
+	go t.serveUnikraft(setup)
+}
+
+// serveUnikraft acquires one diode socket and one native pipe. Once connected,
+// only the owner lifetime bounds I/O; neither endpoint is replaced on loss.
+func (t *pairTimesync) serveUnikraft(setup context.Context) {
+	defer t.workers.Done()
+	// Closing the listener interrupts an outstanding accept on setup timeout.
+	cancelAccept := context.AfterFunc(setup, func() { _ = t.listener.Close() })
+	peer, err := t.listener.Accept()
+	cancelAccept()
+	_ = t.listener.Close()
+	if err != nil {
+		t.fail(fmt.Errorf("protected Unikraft timesync accept: %w", err))
+		return
+	}
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		_ = peer.Close()
+		return
+	}
+	t.peer = peer
+	close(t.rootConnected)
+	t.mu.Unlock()
+
+	select {
+	case <-setup.Done():
+		t.fail(context.Cause(setup))
+		return
+	case <-t.startPipe:
+	}
+	acquire, cancel := context.WithTimeout(setup, protectedPairGCSBudget)
+	defer cancel()
+	t.bridge(acquire, peer, peer)
 }
 
 // observeProcess reports exit before Cmd.Wait joins any command-owned output or
@@ -169,7 +225,7 @@ func (t *pairTimesync) observeProcess() {
 
 // bridge acquires the immutable workload endpoint and pumps complete IC
 // records. Acquisition cancellation does not shorten a connected pipe lifetime.
-func (t *pairTimesync) bridge(acquire context.Context) {
+func (t *pairTimesync) bridge(acquire context.Context, toPeer io.Writer, fromPeer io.Reader) {
 	name := `\\.\pipe\hcs-timesync-` + strings.ToLower(t.pair.workload.options.TimesyncRelayID.String())
 	conn, err := acquireTimesyncPipe(acquire, name)
 	if err != nil {
@@ -187,15 +243,16 @@ func (t *pairTimesync) bridge(acquire context.Context) {
 	t.mu.Unlock()
 
 	var pumps errgroup.Group
+	// Native records travel unchanged; neither socket nor stdout preserves
+	// record boundaries on reads.
 	pumps.Go(func() error {
-		err := pumpTimesyncRecords(t.requests, conn, timesync.Request)
+		err := pumpTimesyncRecords(toPeer, conn, timesync.Request)
 		t.fail(fmt.Errorf("protected timesync requests: %w", err))
 		return err
 	})
 	pumps.Go(func() error {
-		// Stdout is a stream, not message-framed. Reassembly preserves native
-		// padding and each response becomes exactly one Windows pipe Write.
-		err := pumpTimesyncRecords(conn, t.responses, timesync.Response)
+		// Each response becomes exactly one native Windows pipe Write.
+		err := pumpTimesyncRecords(conn, fromPeer, timesync.Response)
 		t.fail(fmt.Errorf("protected timesync responses: %w", err))
 		return err
 	})
@@ -249,29 +306,43 @@ func (t *pairTimesync) fail(err error) {
 func (t *pairTimesync) stopIO() {
 	t.mu.Lock()
 	t.closed = true
-	conn := t.conn
+	conn, peer, listener := t.conn, t.peer, t.listener
 	t.mu.Unlock()
 	if conn != nil {
 		_ = conn.Close()
 	}
-	_ = t.requests.Close()
-	_ = t.responses.Close()
-	_ = t.output.Close()
+	if peer != nil {
+		_ = peer.Close()
+	}
+	if listener != nil {
+		_ = listener.Close()
+	}
+	if t.requests != nil {
+		_ = t.requests.Close()
+		_ = t.responses.Close()
+		_ = t.output.Close()
+	}
 }
 
 // waitReady requires connection and validated device setup, not a fresh sample.
-// Guest readiness and native connection may overlap workload boot/GCS startup.
+// The appliance startup status supplies independent guest provider evidence;
+// Linux observes its foreground relay's readiness file instead.
 func (t *pairTimesync) waitReady(setup context.Context) error {
 	select {
 	case <-setup.Done():
 		return context.Cause(setup)
 	case <-t.connected:
+		if err := context.Cause(setup); err != nil {
+			return err
+		}
 	}
-	if _, err := t.pair.guest(setup, &t.pair.diode,
-		`until [ -f `+timesyncRelayReadyPath+` ]; do sleep 0.1; done`); err != nil {
-		return err
+	if t.rootConnected == nil {
+		if _, err := t.pair.guest(setup, &t.pair.diode,
+			`until [ -f `+timesyncRelayReadyPath+` ]; do sleep 0.1; done`); err != nil {
+			return err
+		}
+		t.providerReady = true
 	}
-	t.providerReady = true
 	return t.check()
 }
 
