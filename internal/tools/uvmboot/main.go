@@ -100,6 +100,7 @@ func main() {
 	}
 
 	app.Commands = []cli.Command{
+		guestCommand,
 		cpuTopologyCommand,
 		cpuGroupCommand,
 		lcowCommand,
@@ -115,7 +116,7 @@ func main() {
 		if err := prepareVMResources(c); err != nil {
 			return err
 		}
-		if !winapi.IsElevated() {
+		if !winapi.IsElevated() && c.Args().First() != "guest" {
 			return fmt.Errorf("%s must be run in an elevated context", c.App.Name)
 		}
 

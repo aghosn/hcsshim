@@ -1,6 +1,6 @@
 //go:build windows
 
-package main
+package guestboot
 
 import (
 	"context"
@@ -282,13 +282,14 @@ func TestStateCopy(t *testing.T) {
 	hash := sha256.Sum256(data)
 	expected := hex.EncodeToString(hash[:])
 	for name, digest := range map[string]string{
-		"correct":   expected,
-		"incorrect": strings.Repeat("0", 64),
-		"malformed": "x",
+		"correct":     expected,
+		"incorrect":   strings.Repeat("0", 64),
+		"malformed":   "x",
+		"record only": "",
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := copyState(source, filepath.Join(root, name), digest)
-			if (err == nil) != (name == "correct") {
+			if (err == nil) != (name == "correct" || name == "record only") {
 				t.Fatalf("unexpected copy verdict: %v", err)
 			}
 		})
