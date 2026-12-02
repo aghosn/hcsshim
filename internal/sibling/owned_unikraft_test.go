@@ -174,6 +174,12 @@ func TestProtectedSharedOwnedUnikraftSelectorGrammar(t *testing.T) {
 		"list-hides-separator":  base + " " + selector + " other.list=[ -- ]",
 		"guest-usage":           base + " help " + selector + " --",
 		"guest-argv-limit":      base + strings.Repeat(" arg", 60) + " " + selector + " --",
+		"short-prefix-hidden":   base + " libukbus_vmbu.aegis_protected=1 --",
+		"short-prefix-bare":     base + " libukbus_vmbu.aegis_protected --",
+		"empty-prefix-hidden":   base + " .aegis_protected=[1] --",
+		"short-prefix-override": base + " " + selector + " libukbus_vmbu.aegis_protected=0 --",
+		"short-prefix-list":     base + " " + selector + " libukbus.aegis_protected=[ 0 ] --",
+		"short-prefix-relay":    base + " " + selector + " libukbus_vmbu.gcs_relay=0 --",
 	} {
 		t.Run(name, func(t *testing.T) {
 			config := ownedUnikraftFixture(t, command, 32768)

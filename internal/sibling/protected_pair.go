@@ -622,8 +622,9 @@ func (p *protectedPair) bootstrapUnikraft(ctx context.Context) (result error) {
 		},
 	}
 	if p.fullUnikraft() {
-		// The diode can dial as soon as it boots, before workload Create is
-		// legal. Retain the listeners until Import permits their transfer.
+		// Prebind before workload Create and retain the listeners until Import
+		// permits transfer. The diode dials only after both native Starts
+		// trigger its sibling offer.
 		steps.armListeners = func(ctx context.Context) error {
 			relays, listener, err := p.diode.vm.BindProtectedApplianceRelays()
 			if err != nil {

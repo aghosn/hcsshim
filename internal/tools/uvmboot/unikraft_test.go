@@ -66,6 +66,23 @@ func TestUnikraftManifestRejectsProtectedOwnerSelection(t *testing.T) {
 			t.Fatalf("ordinary uvmboot admitted an ambiguous boot selector: %q", invalid)
 		}
 	}
+	// The shared parser must reject the alias itself, even when the ordinary
+	// launcher would independently reject the visible canonical marker.
+	for _, invalid := range []string{
+		command + " libukbus_vmbu.aegis_protected=1 --",
+		command + " .aegis_protected --",
+		command + " " + marker + " libukbus_vmbu.aegis_protected=0 --",
+		command + " " + marker + " libukbus.aegis_protected=[ 0 ] --",
+	} {
+		cfg, err := parseUnikraftManifest(strings.NewReader(unikraftTestManifest(invalid)))
+		if cfg != nil || err == nil || !strings.Contains(err.Error(), "noncanonical Unikraft library prefix") {
+			t.Fatalf("ordinary uvmboot did not reject the alternate boot selector %q: %+v, %v", invalid, cfg, err)
+		}
+	}
+	ordinary := command + " libhyperv_diode_net.diagnostics=1 --"
+	if _, err := parseUnikraftManifest(strings.NewReader(unikraftTestManifest(ordinary))); err != nil {
+		t.Fatalf("valid unrelated guest library parameter was rejected: %v", err)
+	}
 }
 
 func TestUnikraftManifestAndStorageAssignments(t *testing.T) {

@@ -190,7 +190,8 @@ func ParseUnikraftManifest(reader io.Reader) (*UnikraftConfig, error) {
 // uk_boot_early_init_parse_cmdl skips argv[0] and does not apply library
 // arguments without a separator observed by its bounded argument parser.
 func unikraftBootParameters(command string) (map[string]string, error) {
-	const prefix = "libukbus_vmbus."
+	const library = "libukbus_vmbus"
+	const prefix = library + "."
 	// Limits are from the packaged diodes' LIBUKBOOT configuration. The
 	// separator must fit with room for uk_argnparse to terminate its token.
 	if len(command) >= 4096 || strings.ContainsRune(command, 0) {
@@ -242,10 +243,17 @@ func unikraftBootParameters(command string) (map[string]string, error) {
 			return nil, errors.New("Unikraft boot arguments request guest library usage, not startup")
 		}
 		if !isParameter {
+			lib, suffix, dotted := strings.Cut(field, ".")
+			key, value, assigned := strings.Cut(suffix, "=")
+			// find_libparam matches only the supplied library length, even
+			// when it is zero, but requires the exact parameter name. Check
+			// before list handling or a guest alias could select or override
+			// a host-managed value through a bare, scalar or list argument.
+			if dotted && strings.HasPrefix(library, lib) && isManagedUnikraftBootParameter(key) {
+				return nil, fmt.Errorf("noncanonical Unikraft library prefix in %q; use %s", field, library)
+			}
 			// The guest enters list mode at '[' after a dotted parameter's
 			// '=' even when the parameter isn't recognized.
-			_, suffix, dotted := strings.Cut(field, ".")
-			_, value, assigned := strings.Cut(suffix, "=")
 			inList = dotted && assigned && strings.HasPrefix(value, "[") && !strings.HasSuffix(value, "]")
 			continue
 		}
@@ -262,4 +270,16 @@ func unikraftBootParameters(command string) (map[string]string, error) {
 		return nil, errors.New("Unikraft library parameters require a -- separator")
 	}
 	return params, nil
+}
+
+// isManagedUnikraftBootParameter identifies the guest parameters whose values
+// the host uses when selecting or configuring the appliance.
+func isManagedUnikraftBootParameter(key string) bool {
+	switch key {
+	case "aegis_protected", "idle", "gcs_relay", "live_storage", "storage_controller", "storage_luns",
+		"uplink_device", "uplink_address", "uplink_gateway", "provider_address", "peer_address", "provider_mac", "peer_mac":
+		return true
+	default:
+		return false
+	}
 }

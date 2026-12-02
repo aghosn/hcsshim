@@ -190,9 +190,9 @@ func TestGCSRelayFailuresDoNotSelectFallback(t *testing.T) {
 	}
 }
 
-// TestGCSLogRelayProtectedPrebind verifies that the full appliance can dial
-// before workload Create. Partial prebind is unwound, and a transferred log
-// socket closes on consumer completion without touching workload control.
+// TestGCSLogRelayProtectedPrebind checks host binding before workload Create;
+// guest dials await both native Starts and the diode's offer. Partial prebind
+// is unwound, and a transferred log socket closes without touching control.
 func TestGCSLogRelayProtectedPrebind(t *testing.T) {
 	for _, fail := range []uint32{guestresource.GCSRelayControlPort, guestresource.GCSRelayLogPort, diodecontrol.TimesyncPort, 0} {
 		diode := &UtilityVM{
