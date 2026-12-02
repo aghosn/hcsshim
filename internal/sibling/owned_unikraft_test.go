@@ -740,10 +740,25 @@ func unikraftStatusFixture(t *testing.T, ctx context.Context, flags *atomic.Uint
 // still carries the C fixture's negotiation after setup returns. Only owner
 // cancellation or transport loss stops the established pumps.
 func TestProtectedSharedOwnedUnikraftTimesync(t *testing.T) {
-	const peers = diodecontrol.GCSPeer | diodecontrol.LogPeer | diodecontrol.TimePeer
-	for _, scenario := range []string{"missing-pipe", "bad-response", "native-pipe", "owner-cancel"} {
+	// Report local observations independently of the production readiness mask.
+	const local = diodecontrol.GCSListener | diodecontrol.GCSRoot |
+		diodecontrol.LogListener | diodecontrol.LogRoot | diodecontrol.AttestReady |
+		diodecontrol.TimeRegistered | diodecontrol.TimeRoot
+	const complete = local | diodecontrol.GCSPeer | diodecontrol.LogPeer | diodecontrol.TimePeer
+	for _, scenario := range []struct {
+		name        string
+		missingPeer uint32
+	}{
+		{name: "missing-pipe"},
+		{name: "missing-gcs-peer", missingPeer: diodecontrol.GCSPeer},
+		{name: "missing-log-peer", missingPeer: diodecontrol.LogPeer},
+		{name: "missing-time-peer", missingPeer: diodecontrol.TimePeer},
+		{name: "bad-response"},
+		{name: "native-pipe"},
+		{name: "owner-cancel"},
+	} {
 		// Use independent streams and owner lifetime for each outcome.
-		t.Run(scenario, func(t *testing.T) {
+		t.Run(scenario.name, func(t *testing.T) {
 			ctx, stop := context.WithCancelCause(context.Background())
 			setup, finishSetup := context.WithTimeout(ctx, 5*time.Second)
 			defer finishSetup()
@@ -753,7 +768,7 @@ func TestProtectedSharedOwnedUnikraftTimesync(t *testing.T) {
 			}
 			pair := &Pair{done: make(chan struct{})}
 			var flags atomic.Uint32
-			flags.Store(unikraftProviders)
+			flags.Store(local)
 			p := &protectedPair{
 				pair: pair, ctx: ctx, cancel: stop, config: workloadVmbusNoRpConfigFixture(),
 				unikraftControl: unikraftStatusFixture(t, setup, &flags),
@@ -790,8 +805,8 @@ func TestProtectedSharedOwnedUnikraftTimesync(t *testing.T) {
 			}
 			// Start admits native pipe acquisition, not post-Start readiness.
 			close(p.timesync.startPipe)
-			if scenario == "missing-pipe" {
-				flags.Store(unikraftProviders | peers)
+			if scenario.name == "missing-pipe" {
+				flags.Store(complete)
 				wait, cancel := context.WithTimeout(setup, 250*time.Millisecond)
 				defer cancel()
 				if err := p.waitUnikraftWorkloadServices(wait); !errors.Is(err, context.DeadlineExceeded) || !p.timesync.providerReady {
@@ -818,15 +833,16 @@ func TestProtectedSharedOwnedUnikraftTimesync(t *testing.T) {
 			case <-setup.Done():
 				t.Fatal("native time pipe connection was not published")
 			}
-			if scenario == "bad-response" {
-				flags.Store(unikraftProviders | diodecontrol.GCSPeer | diodecontrol.LogPeer)
+			if scenario.missingPeer != 0 {
+				flags.Store(complete &^ scenario.missingPeer)
 				wait, cancel := context.WithTimeout(setup, 250*time.Millisecond)
 				defer cancel()
 				if err := p.waitUnikraftWorkloadServices(wait); !errors.Is(err, context.DeadlineExceeded) || p.timesync.providerReady {
-					t.Fatalf("native pipe without the time peer must fail post-Start readiness: %v", err)
+					t.Fatalf("native pipe without peer observation %#x must fail post-Start readiness: %v", scenario.missingPeer, err)
 				}
+				return
 			}
-			flags.Store(unikraftProviders | peers)
+			flags.Store(complete)
 			if err := p.waitUnikraftWorkloadServices(setup); err != nil {
 				t.Fatal(err)
 			}
@@ -856,7 +872,7 @@ func TestProtectedSharedOwnedUnikraftTimesync(t *testing.T) {
 				}
 			}
 			stopCause := errors.New("fixture owner canceled")
-			switch scenario {
+			switch scenario.name {
 			case "owner-cancel":
 				p.stop(stopCause)
 			case "native-pipe":
@@ -872,8 +888,8 @@ func TestProtectedSharedOwnedUnikraftTimesync(t *testing.T) {
 			defer terminal.Stop()
 			select {
 			case <-ctx.Done():
-				if err := context.Cause(ctx); (scenario == "owner-cancel" && !errors.Is(err, stopCause)) ||
-					(scenario != "owner-cancel" && !strings.Contains(err.Error(), "protected timesync")) {
+				if err := context.Cause(ctx); (scenario.name == "owner-cancel" && !errors.Is(err, stopCause)) ||
+					(scenario.name != "owner-cancel" && !strings.Contains(err.Error(), "protected timesync")) {
 					t.Fatalf("unexpected owner stop cause: %v", err)
 				}
 			case <-terminal.C:
@@ -884,7 +900,7 @@ func TestProtectedSharedOwnedUnikraftTimesync(t *testing.T) {
 			if _, err := peer.Read(one[:]); err != io.EOF {
 				t.Fatalf("time relay did not close the guest stream: %v", err)
 			}
-			if scenario != "native-pipe" {
+			if scenario.name != "native-pipe" {
 				if _, err := producer.Read(one[:]); err != io.EOF {
 					t.Fatalf("time relay did not close the native pipe: %v", err)
 				}
