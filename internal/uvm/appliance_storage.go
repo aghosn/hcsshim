@@ -74,6 +74,21 @@ func verifyApplianceExports(opts *LCOWApplianceOptions, exports []diodecontrol.E
 	return nil
 }
 
+// FinishProtectedApplianceStorage joins the existing boot export handshake
+// after the protected owner has started both participants. Only that owner
+// calls it, once, and retains VM resources through return, even on cancellation.
+func (uvm *UtilityVM) FinishProtectedApplianceStorage(ctx context.Context) error {
+	opts, ok := uvm.createOpts.(*OptionsLCOW)
+	if !ok || opts.Appliance == nil || !opts.Appliance.ProtectedServices ||
+		!opts.Appliance.NativeStorageControl || !uvm.startInvoked.Load() {
+		return errors.New("deferred storage handshake requires a started protected appliance")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return uvm.startApplianceStorage(ctx, opts.Appliance)
+}
+
 func (uvm *UtilityVM) startApplianceStorage(ctx context.Context, opts *LCOWApplianceOptions) error {
 	if !opts.NativeStorageControl {
 		return nil

@@ -29,7 +29,7 @@ import (
 )
 
 func ownedUnikraftParameters() string {
-	return "libukbus_vmbus.storage_controller=" + guestrequest.ScsiControllerGuids[0] +
+	return "console=ttyS0 libukbus_vmbus.storage_controller=" + guestrequest.ScsiControllerGuids[0] +
 		" libukbus_vmbus.storage_luns=0:0:ro libukbus_vmbus.live_storage=1 libukbus_vmbus.uplink_device=0" +
 		" libukbus_vmbus.uplink_address=172.31.250.2 libukbus_vmbus.uplink_gateway=172.31.250.1" +
 		" libukbus_vmbus.provider_address=10.200.0.1 libukbus_vmbus.peer_address=10.200.0.2" +
@@ -61,7 +61,7 @@ func ownedUnikraftFixture(t *testing.T, parameters string, pages uint64) *Config
 }
 
 func TestOwnedUnikraftPrebootRootAndNoDiodeGCS(t *testing.T) {
-	config := ownedUnikraftFixture(t, ownedUnikraftParameters(), 32768)
+	config := ownedUnikraftFixture(t, ownedUnikraftParameters()+" --", 32768)
 	cfg, err := loadOwnedUnikraft(config)
 	if err != nil {
 		t.Fatal(err)
@@ -107,7 +107,7 @@ func TestProtectedSharedOwnedUnikraftFirmwareSelection(t *testing.T) {
 	const selected = " libukbus_vmbus.aegis_protected=1"
 	parameters := ownedUnikraftParameters() + " libukbus_vmbus.gcs_relay=1"
 	for _, sel := range []string{"", selected, selected + selected, " --" + selected, " libukbus_vmbus.aegis_protected=2"} {
-		config := ownedUnikraftFixture(t, parameters+sel, 32768)
+		config := ownedUnikraftFixture(t, parameters+sel+" --", 32768)
 		config.MediateGCS = true
 		if sel != "" {
 			if _, err := loadOwnedUnikraft(config); err == nil {
@@ -142,6 +142,64 @@ func TestProtectedSharedOwnedUnikraftFirmwareSelection(t *testing.T) {
 			if err := configureOwnedUnikraft(workload, diode, config, cfg, "unique-pair", ""); err == nil {
 				t.Fatal("full profile admitted without a workload log consumer")
 			}
+		}
+	}
+}
+
+// TestProtectedSharedOwnedUnikraftSelectorGrammar rejects ambiguous selection
+// at the owned package boundary. Guest normalization must neither enable an
+// apparently unmarked image nor disable an apparently marked image.
+func TestProtectedSharedOwnedUnikraftSelectorGrammar(t *testing.T) {
+	const key = "libukbus_vmbus.aegis_protected"
+	const selector = key + "=1"
+	base := ownedUnikraftParameters() + " libukbus_vmbus.gcs_relay=1"
+	for name, command := range map[string]string{
+		"quoted-selector":       base + ` "` + selector + `" --`,
+		"quoted-selector-value": base + " " + key + `='1' --`,
+		"escaped-selector":      base + ` \` + selector + " --",
+		"quoted-separator":      base + ` "--" ` + selector + " --",
+		"escaped-separator":     base + ` \-- ` + selector + " --",
+		"selector-as-argv0":     selector + " " + base + " --",
+		"after-separator":       base + " -- " + selector,
+		"later-separator":       base + " -- -- " + selector,
+		"missing-separator":     base + " " + selector,
+		"duplicate-selector":    base + " " + selector + " " + selector + " --",
+		"disabled-selector":     base + " " + key + "=0 --",
+		"bare-selector":         base + " " + key + " --",
+		"alternate-value":       base + " " + key + "=01 --",
+		"extra-whitespace":      base + "\u00a0" + selector + " --",
+		"form-feed":             base + "\f" + selector + " --",
+		"nul-before-separator":  base + " " + selector + "\x00 --",
+		"list-hides-selection":  base + " other.list=[ " + selector + " ] --",
+		"list-hides-separator":  base + " " + selector + " other.list=[ -- ]",
+		"guest-usage":           base + " help " + selector + " --",
+		"guest-argv-limit":      base + strings.Repeat(" arg", 60) + " " + selector + " --",
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := ownedUnikraftFixture(t, command, 32768)
+			config.MediateGCS, config.Interactive = true, true
+			for _, protected := range []bool{false, true} {
+				config.ProtectedShared, config.WorkloadVmbusNoRp = protected, protected
+				if cfg, err := loadOwnedUnikraft(config); err == nil {
+					t.Fatalf("ambiguous command admitted with protected=%t: %+v", protected, cfg)
+				}
+			}
+		})
+	}
+	// Quoting and escapes after a real stop token remain application syntax;
+	// they cannot alter the guest's interpretation of the boot selector.
+	const app = ` -- 'argument with spaces' escaped\ argument`
+	for _, marked := range []bool{false, true} {
+		command := base
+		if marked {
+			command += "\t" + selector
+		}
+		config := ownedUnikraftFixture(t, command+app, 32768)
+		config.ProtectedShared, config.WorkloadVmbusNoRp = true, true
+		config.MediateGCS, config.Interactive = true, true
+		cfg, err := loadOwnedUnikraft(config)
+		if err != nil || cfg.Protected != marked {
+			t.Fatalf("plain boot prefix selected wrong owner: %+v, %v", cfg, err)
 		}
 	}
 }
@@ -181,7 +239,7 @@ func TestProtectedSharedOwnedUnikraftBackingAdmission(t *testing.T) {
 }
 
 func TestOwnedUnikraftIndependentWorkloadResources(t *testing.T) {
-	config := ownedUnikraftFixture(t, ownedUnikraftParameters(), 32768)
+	config := ownedUnikraftFixture(t, ownedUnikraftParameters()+" --", 32768)
 	for _, resources := range [][]VMResources{
 		nil,
 		{{ProcessorCount: 1, MemoryMB: 130}, {ProcessorCount: 1, MemoryMB: 4096}},
@@ -242,15 +300,15 @@ func TestOwnedUnikraftRejectsWrongBootGeometry(t *testing.T) {
 		"no-network":      strings.Split(parameters, " libukbus_vmbus.uplink_device=")[0],
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := loadOwnedUnikraft(ownedUnikraftFixture(t, command, 32768)); err == nil {
+			if _, err := loadOwnedUnikraft(ownedUnikraftFixture(t, command+" --", 32768)); err == nil {
 				t.Fatal("accepted firmware incompatible with the native owned pair")
 			}
 		})
 	}
-	if _, err := loadOwnedUnikraft(ownedUnikraftFixture(t, parameters, 24576)); err == nil {
+	if _, err := loadOwnedUnikraft(ownedUnikraftFixture(t, parameters+" --", 24576)); err == nil {
 		t.Fatal("silently changed the deferred 128 MiB memory configuration")
 	}
-	config := ownedUnikraftFixture(t, parameters, 32768)
+	config := ownedUnikraftFixture(t, parameters+" --", 32768)
 	if err := os.Remove(filepath.Join(config.UnikraftPackage, "guest.vmgs")); err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +318,7 @@ func TestOwnedUnikraftRejectsWrongBootGeometry(t *testing.T) {
 }
 
 func TestOwnedUnikraftSelectionIsExplicitAndRejectsRelayFallback(t *testing.T) {
-	config := ownedUnikraftFixture(t, ownedUnikraftParameters(), 32768)
+	config := ownedUnikraftFixture(t, ownedUnikraftParameters()+" --", 32768)
 	for _, change := range []func(*Config){
 		func(c *Config) { c.UnikraftPackage = "relative" },
 		func(c *Config) { c.SharedMemoryBytes = 16 << 20 },
@@ -306,7 +364,7 @@ func TestOwnedUnikraftSelectionIsExplicitAndRejectsRelayFallback(t *testing.T) {
 }
 
 func TestOwnedUnikraftMediatedFirmwareSelection(t *testing.T) {
-	config := ownedUnikraftFixture(t, ownedUnikraftParameters()+" libukbus_vmbus.gcs_relay=1", 32768)
+	config := ownedUnikraftFixture(t, ownedUnikraftParameters()+" libukbus_vmbus.gcs_relay=1 --", 32768)
 	if _, err := loadOwnedUnikraft(config); err == nil {
 		t.Fatal("accepted relay firmware with a direct workload GCS route")
 	}
@@ -477,7 +535,7 @@ func TestProtectedSharedOwnedUnikraftConsoleCollision(t *testing.T) {
 // verified workload template, but the appliance attaches a distinct copy
 // before workload Create. Neither source nor the workload copy is overwritten.
 func TestProtectedSharedOwnedUnikraftRoot(t *testing.T) {
-	config := ownedUnikraftFixture(t, ownedUnikraftParameters()+" libukbus_vmbus.gcs_relay=1", 32768)
+	config := ownedUnikraftFixture(t, ownedUnikraftParameters()+" libukbus_vmbus.gcs_relay=1 --", 32768)
 	config.ProtectedShared, config.MediateGCS, config.Interactive, config.WorkloadVmbusNoRp = true, true, true, true
 	config.RunID = "root-fixture"
 	config.CleanupReceiptPath = filepath.Join(t.TempDir(), "protected-cleanup-result.json")
@@ -647,8 +705,8 @@ func TestProtectedSharedOwnedUnikraftProbe(t *testing.T) {
 // actual pre- and post-Start decisions separately from native VM operations.
 func TestProtectedSharedOwnedUnikraftHandoff(t *testing.T) {
 	phases := []string{"diode_prepare", "diode_create", "diode_listeners",
-		"diode_start_and_storage_handshake", "workload_create", "workload_gcs_relay",
-		"provider_readiness", "workload_start_result", "handoff"}
+		"diode_native_start", "workload_create", "workload_gcs_relay",
+		"workload_start_result", "guest_storage_and_service_readiness", "handoff"}
 	for _, fail := range append(append([]string{}, phases...), "") {
 		failure := errors.New("fixture phase failed")
 		var got []string
@@ -665,10 +723,10 @@ func TestProtectedSharedOwnedUnikraftHandoff(t *testing.T) {
 		steps := protectedUnikraftSteps{
 			prepare: step(phases[0]), createDiode: step(phases[1]), armListeners: step(phases[2]),
 			startDiode: step(phases[3]), createWorkload: step(phases[4]), configureRelay: step(phases[5]),
-			waitReady: step(phases[6]), handoff: step(phases[8]),
+			waitReady: step(phases[7]), handoff: step(phases[8]),
 			// Model successful native dispatch independently of final handoff.
 			startWorkload: func(ctx context.Context) protectedStartOutcome {
-				return protectedStartOutcome{called: true, err: step(phases[7])(ctx)}
+				return protectedStartOutcome{called: true, err: step(phases[6])(ctx)}
 			},
 		}
 		// Record only phases actually attempted by the owner sequence.
@@ -683,6 +741,183 @@ func TestProtectedSharedOwnedUnikraftHandoff(t *testing.T) {
 		} else if err != nil || !reflect.DeepEqual(got, phases) {
 			t.Fatalf("full setup did not hand off: %v, %v", got, err)
 		}
+	}
+}
+
+// TestProtectedSharedOwnedUnikraftNativeOfferBarrier models the native barrier:
+// only both Starts make the diode descriptor and storage handshake available.
+// The actual runner must import the observed lease and wire the listeners first,
+// then require native evidence and production service predicates before handoff.
+func TestProtectedSharedOwnedUnikraftNativeOfferBarrier(t *testing.T) {
+	const local = diodecontrol.GCSListener | diodecontrol.GCSRoot |
+		diodecontrol.LogListener | diodecontrol.LogRoot | diodecontrol.AttestReady |
+		diodecontrol.TimeRegistered | diodecontrol.TimeRoot
+	const joined = local | diodecontrol.GCSPeer | diodecontrol.LogPeer | diodecontrol.TimePeer
+	for _, scenario := range []string{"ready", "missing-bootstrap", "wrong-import", "canceled", "missing-peer", "seal-rejected"} {
+		t.Run(scenario, func(t *testing.T) {
+			owner, cancelOwner := context.WithCancelCause(context.Background())
+			defer cancelOwner(nil)
+			ctx, cancel := context.WithTimeout(owner, 2*time.Second)
+			defer cancel()
+			config := workloadVmbusNoRpConfigFixture()
+			config.CleanupReceiptPath = filepath.Join(t.TempDir(), "protected-cleanup-result.json")
+			file, err := os.Create(filepath.Join(filepath.Dir(config.CleanupReceiptPath), protectedPairLogName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			_, stopWatch := context.WithCancel(context.Background())
+			defer stopWatch()
+			pair := &Pair{done: make(chan struct{})}
+			var flags atomic.Uint32
+			p := &protectedPair{
+				config: config, log: file, pair: pair, ctx: owner, cancel: cancelOwner, stopWatch: stopWatch,
+				unikraft: &UnikraftConfig{Protected: true}, unikraftControl: unikraftStatusFixture(t, ctx, &flags),
+				backing:  &ProtectedBacking{size: 32 << 20, pages: 8192},
+				diode:    protectedVMAttempt{options: testOptions()},
+				workload: protectedVMAttempt{options: testOptions()},
+			}
+			pair.protected = p
+			p.timesync = &pairTimesync{pair: p, connected: make(chan struct{}), rootConnected: make(chan struct{})}
+			offer := make(chan struct{})
+			var armed, diodeStarted, imported, attached, workloadStarted, storageReady, sealCalled, handedOff bool
+			failure := errors.New("fixture could not seal backing admission")
+			stopped := errors.New("fixture canceled after native dispatch")
+			valid := hcsschema.ProtectedSharedRegionInfo{
+				Version: 2, LeaseId: 7, PageCount: 8192, InitializedPages: 8192, Prepared: true, Installed: true,
+			}
+			steps := protectedUnikraftSteps{
+				// Preboot storage preparation is not the boot export handshake.
+				prepare: func(context.Context) error { return nil },
+				// Retain the fact that native Create was dispatched; the fake
+				// intentionally cannot supply a VM handle to native cleanup.
+				createDiode: func(context.Context) error {
+					p.diode.createAttempt = true
+					p.backing.MarkCreateAttempt()
+					return nil
+				},
+				// Arm the host endpoints without claiming a guest connection.
+				armListeners: func(context.Context) error { armed = true; return nil },
+				// Reflect a completed native Start, with an independent receipt.
+				startDiode: func(context.Context) error {
+					if !armed {
+						return errors.New("diode started before host listener bind")
+					}
+					diodeStarted = true
+					if scenario == "missing-bootstrap" {
+						return p.backing.ObserveStartup(nil)
+					}
+					return p.backing.ObserveStartup(&valid)
+				},
+				// Exercise the real lease rule rather than permitting Import
+				// based on native Start return or an offer/guest marker alone.
+				createWorkload: func(context.Context) error {
+					region, err := p.backing.Region(hcsschema.ProtectedSharedBackingImport)
+					if err != nil {
+						return err
+					}
+					if region.ProtectedSharedLeaseId != valid.LeaseId {
+						return errors.New("Import used the wrong bootstrap lease")
+					}
+					p.workload.createAttempt = true
+					imported = true
+					return nil
+				},
+				// Transfer the previously armed host listeners before dispatch.
+				configureRelay: func(context.Context) error {
+					attached = imported && armed
+					return nil
+				},
+				// Both successful native worker Starts release the diode
+				// offer; the workload receipt remains a separate host gate.
+				startWorkload: func(context.Context) protectedStartOutcome {
+					if !diodeStarted || !attached || storageReady || flags.Load() != 0 {
+						return protectedStartOutcome{err: errors.New("invalid listener or native start order")}
+					}
+					workloadStarted = true
+					close(offer)
+					receipt := valid
+					if scenario == "wrong-import" {
+						receipt.LeaseId++
+					}
+					if scenario == "canceled" {
+						p.stop(stopped)
+					}
+					return protectedStartOutcome{called: true, err: p.backing.ObserveStartup(&receipt)}
+				},
+				// Model only offer delivery and primitive connections. Keep
+				// production status parsing and the guest/pipe readiness gates.
+				waitReady: func(ctx context.Context) error {
+					select {
+					case <-ctx.Done():
+						return context.Cause(ctx)
+					case <-offer:
+					}
+					storageReady = true
+					flags.Store(joined)
+					if scenario == "missing-peer" {
+						flags.Store(local)
+					}
+					close(p.timesync.rootConnected)
+					close(p.timesync.connected)
+					return p.waitUnikraftWorkloadServices(ctx)
+				},
+				// Substitute the terminal native admission result, not an
+				// earlier readiness decision. A denied seal cannot hand off.
+				handoff: func(context.Context) error {
+					if !storageReady || !p.timesync.providerReady {
+						return errors.New("handoff preceded guest readiness")
+					}
+					sealCalled = true
+					if scenario == "seal-rejected" {
+						return failure
+					}
+					handedOff = true
+					return nil
+				},
+			}
+			// Phase diagnostics may not authorize any native transition.
+			err = steps.run(ctx, func(string, error) error { return nil })
+			switch scenario {
+			case "ready":
+				if err != nil || !handedOff || !sealCalled {
+					t.Fatalf("both native Starts did not unlock the offer and handoff: %v", err)
+				}
+				return
+			case "missing-bootstrap":
+				if err == nil || imported || workloadStarted {
+					t.Fatalf("missing bootstrap evidence admitted Import: %v", err)
+				}
+			case "wrong-import":
+				if err == nil || !workloadStarted || storageReady {
+					t.Fatalf("mismatched import receipt advanced after native Start: %v", err)
+				}
+			case "canceled":
+				if !errors.Is(err, stopped) || !workloadStarted || storageReady {
+					t.Fatalf("canceled owner advanced after native Start: %v", err)
+				}
+			case "missing-peer":
+				if !errors.Is(err, context.DeadlineExceeded) || !storageReady || sealCalled {
+					t.Fatalf("missing peer evidence admitted native sealing: %v", err)
+				}
+			case "seal-rejected":
+				if !errors.Is(err, failure) || !sealCalled {
+					t.Fatalf("native admission rejection did not reach the owner: %v", err)
+				}
+			}
+			if handedOff {
+				t.Fatal("returned a live owner after failed startup")
+			}
+			// Missing native handles model an unobservable attempted Create.
+			// The production cleanup decision must retain ownership rather than
+			// mint a release receipt from guest readiness or test observations.
+			if err := pair.close(err); err == nil || !strings.Contains(err.Error(), "native cleanup incomplete") {
+				t.Fatalf("unobservable native cleanup returned success: %v", err)
+			}
+			if _, err := os.Stat(config.CleanupReceiptPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("published release without native cleanup evidence: %v", err)
+			}
+		})
 	}
 }
 
@@ -736,7 +971,7 @@ func unikraftStatusFixture(t *testing.T, ctx context.Context, flags *atomic.Uint
 }
 
 // TestProtectedSharedOwnedUnikraftTimesync requires both post-Start observations
-// and a Windows message pipe, after proving neither gates pre-Start. The relay
+// and a Windows message pipe. The relay
 // still carries the C fixture's negotiation after setup returns. Only owner
 // cancellation or transport loss stops the established pumps.
 func TestProtectedSharedOwnedUnikraftTimesync(t *testing.T) {
@@ -795,8 +1030,10 @@ func TestProtectedSharedOwnedUnikraftTimesync(t *testing.T) {
 			}
 			defer peer.Close()
 			_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
-			if err := p.waitUnikraftProviders(setup); err != nil {
-				t.Fatalf("pre-Start waited for more than registered providers and root socket: %v", err)
+			select {
+			case <-p.timesync.rootConnected:
+			case <-setup.Done():
+				t.Fatalf("appliance socket was not accepted: %v", context.Cause(setup))
 			}
 			select {
 			case <-p.timesync.connected:

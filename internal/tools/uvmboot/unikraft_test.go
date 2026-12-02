@@ -52,10 +52,24 @@ func TestUnikraftManifestRejectsProtectedOwnerSelection(t *testing.T) {
 	if config != nil || err == nil || !strings.Contains(err.Error(), "requires the protected pair owner") {
 		t.Fatalf("ordinary uvmboot admitted protected firmware: %+v, %v", config, err)
 	}
+	const marker = "libukbus_vmbus.aegis_protected=1"
+	for _, invalid := range []string{
+		command + ` "` + marker + `" --`,
+		command + ` \` + marker + " --",
+		command + ` "--" ` + marker + " --",
+		marker + " " + command + " --",
+		command + " -- " + marker,
+		command + " " + marker,
+		command + " " + marker + " " + marker + " --",
+	} {
+		if cfg, err := parseUnikraftManifest(strings.NewReader(unikraftTestManifest(invalid))); cfg != nil || err == nil {
+			t.Fatalf("ordinary uvmboot admitted an ambiguous boot selector: %q", invalid)
+		}
+	}
 }
 
 func TestUnikraftManifestAndStorageAssignments(t *testing.T) {
-	cfg, err := parseUnikraftManifest(strings.NewReader(unikraftTestManifest(unikraftTestParams())))
+	cfg, err := parseUnikraftManifest(strings.NewReader(unikraftTestManifest(unikraftTestParams() + " --")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,16 +210,16 @@ func TestUnikraftManifestRejectsUnusableBootConfiguration(t *testing.T) {
 		"bad mac":        strings.Replace(base, "peer_mac=02:00:00:00:00:02", "peer_mac=01:00:00:00:00:02", 1),
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := parseUnikraftManifest(strings.NewReader(unikraftTestManifest(command))); err == nil {
+			if _, err := parseUnikraftManifest(strings.NewReader(unikraftTestManifest(command + " --"))); err == nil {
 				t.Fatal("accepted unusable manifest")
 			}
 		})
 	}
 	for _, manifest := range []string{
-		unikraftTestManifest(base) + "{}",
-		unikraftTestManifest(base) + strings.Repeat(" ", 65537),
-		strings.Replace(unikraftTestManifest(base), `"processor_count":1`, `"processor_count":2`, 1),
-		strings.Replace(unikraftTestManifest(base), `"memory_page_count":32768`, `"memory_page_count":8192`, 1),
+		unikraftTestManifest(base+" --") + "{}",
+		unikraftTestManifest(base+" --") + strings.Repeat(" ", 65537),
+		strings.Replace(unikraftTestManifest(base+" --"), `"processor_count":1`, `"processor_count":2`, 1),
+		strings.Replace(unikraftTestManifest(base+" --"), `"memory_page_count":32768`, `"memory_page_count":8192`, 1),
 	} {
 		if _, err := parseUnikraftManifest(strings.NewReader(manifest)); err == nil {
 			t.Fatal("accepted invalid image geometry/trailing JSON")
@@ -214,7 +228,7 @@ func TestUnikraftManifestRejectsUnusableBootConfiguration(t *testing.T) {
 }
 
 func TestUnikraftIndependentServicesAndWorkloadBootstrap(t *testing.T) {
-	all, err := parseUnikraftManifest(strings.NewReader(unikraftTestManifest(unikraftTestParams())))
+	all, err := parseUnikraftManifest(strings.NewReader(unikraftTestManifest(unikraftTestParams() + " --")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +241,10 @@ func TestUnikraftIndependentServicesAndWorkloadBootstrap(t *testing.T) {
 					fields = append(fields, field)
 				}
 			}
-			if _, err := parseUnikraftManifest(strings.NewReader(unikraftTestManifest(strings.Join(fields, " ")))); err != nil {
+			if service == "storage" {
+				fields = append([]string{"console=ttyS0"}, fields...)
+			}
+			if _, err := parseUnikraftManifest(strings.NewReader(unikraftTestManifest(strings.Join(fields, " ") + " --"))); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -334,8 +351,8 @@ func TestUnikraftRootOnlyPairUsesStaticManifestAndSharedWorkload(t *testing.T) {
 	lun := uint8(0)
 	rootPath := filepath.Join(directory, "root.vhdx")
 	modulePath := filepath.Join(directory, "sibling_bus.ko")
-	manifest := unikraftTestManifest("libukbus_vmbus.storage_controller=" +
-		guestrequest.ScsiControllerGuids[0] + " libukbus_vmbus.storage_luns=0:0:ro")
+	manifest := unikraftTestManifest("console=ttyS0 libukbus_vmbus.storage_controller=" +
+		guestrequest.ScsiControllerGuids[0] + " libukbus_vmbus.storage_luns=0:0:ro --")
 	disk := siblingStorageDisk{ID: "root", Role: "root", HostPath: rootPath,
 		Access: "read-only", ExportLUN: &lun}
 	data, err := json.Marshal(siblingStoragePlan{Version: 1, Disks: []siblingStorageDisk{disk}})
@@ -441,7 +458,7 @@ func TestUnikraftPairPreflight(t *testing.T) {
 		}
 	}
 	for name, contents := range map[string]string{
-		"launch-manifest.json": unikraftTestManifest(strings.Join(network, " ") + " libukbus_vmbus.idle=poll"),
+		"launch-manifest.json": unikraftTestManifest(strings.Join(network, " ") + " libukbus_vmbus.idle=poll --"),
 		"guest.vmgs":           "fixture",
 		"sibling_bus.ko":       "fixture",
 		"bench.sh":             "exit 0\n",
@@ -509,7 +526,7 @@ func TestUnikraftPairPreflight(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(directory, "launch-manifest.json"),
-		[]byte(unikraftTestManifest(strings.Join(network, " ")+" libukbus_vmbus.idle=halt")), 0600); err != nil {
+		[]byte(unikraftTestManifest(strings.Join(network, " ")+" libukbus_vmbus.idle=halt --")), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := loadUnikraftConfig(c, nil)

@@ -96,9 +96,9 @@ type protectedPair struct {
 // before workload Start, then checks mediation and seals before sandbox creation.
 // Only the cloned workload receives a fresh pair-owned native timesync route;
 // pipe/device acquisition overlaps boot, with no sample/convergence handoff gate.
-// The measured protected Unikraft backend arms host relays before diode boot,
-// checks registered providers before workload Start and requires connected
-// services and backing admission before handoff. Unmarked Unikraft firmware
+// The measured protected Unikraft backend arms host relays before diode boot
+// and lets both native Starts trigger the diode's late sibling offer. It joins
+// guest services and seals backing admission before handoff. Unmarked firmware
 // instead uses the console-gated Start probe, which never returns success.
 //
 // After owner allocation,
@@ -464,22 +464,34 @@ type protectedUnikraftSteps struct {
 
 var errProtectedUnikraftBringUpOnly = errors.New("protected Unikraft bring-up only: workload Start returned successfully; no sandbox published")
 
-// run executes receipt-before-Import and readiness-before-workload-Start.
-// Only the full path can proceed from Start to the service and admission gates.
+// run executes receipt-before-Import for both profiles. The legacy probe
+// retains its pre-Start console wait. The full path defers all offer-dependent
+// waits until both native Starts and completes handoff only after those waits.
 func (s protectedUnikraftSteps) run(ctx context.Context, record func(string, error) error) error {
 	var diagnostics error
-	for _, step := range []struct {
+	full := s.handoff != nil
+	diodePhase := "diode_start_and_storage_handshake"
+	if full {
+		diodePhase = "diode_native_start"
+	}
+	steps := []struct {
 		phase string
 		run   func(context.Context) error
 	}{
 		{"diode_prepare", s.prepare},
 		{"diode_create", s.createDiode},
 		{"diode_listeners", s.armListeners},
-		{"diode_start_and_storage_handshake", s.startDiode},
+		{diodePhase, s.startDiode},
 		{"workload_create", s.createWorkload},
 		{"workload_gcs_relay", s.configureRelay},
-		{"provider_readiness", s.waitReady},
-	} {
+	}
+	if !full {
+		steps = append(steps, struct {
+			phase string
+			run   func(context.Context) error
+		}{"provider_readiness", s.waitReady})
+	}
+	for _, step := range steps {
 		if step.run == nil && step.phase == "diode_listeners" {
 			continue
 		}
@@ -504,7 +516,7 @@ func (s protectedUnikraftSteps) run(ctx context.Context, record func(string, err
 	if outcome.err != nil {
 		return errors.Join(fmt.Errorf("protected Unikraft %s: %w", phase, outcome.err), diagnostics)
 	}
-	if s.handoff == nil {
+	if !full {
 		return errors.Join(errProtectedUnikraftBringUpOnly, diagnostics)
 	}
 	if !outcome.called {
@@ -513,7 +525,11 @@ func (s protectedUnikraftSteps) run(ctx context.Context, record func(string, err
 	if err := errors.Join(context.Cause(ctx), diagnostics); err != nil {
 		return err
 	}
-	err := s.handoff(ctx)
+	err := s.waitReady(ctx)
+	if err := errors.Join(err, record("guest_storage_and_service_readiness", err), context.Cause(ctx)); err != nil {
+		return fmt.Errorf("protected Unikraft guest storage and service readiness: %w", err)
+	}
+	err = s.handoff(ctx)
 	return errors.Join(err, record("handoff", err))
 }
 
@@ -555,13 +571,16 @@ func (p *protectedPair) bootstrapUnikraft(ctx context.Context) (result error) {
 		createDiode: func(ctx context.Context) error {
 			return p.create(ctx, &p.diode, hcsschema.ProtectedSharedBackingBootstrap)
 		},
-		// Wait for the storage handshake after the native receipt has been
-		// observed; neither handshake success nor console output grants Import.
+		// Only the legacy probe joins storage here. Full firmware cannot
+		// open its management connection until both workers have started.
 		startDiode: func(ctx context.Context) error {
 			if err := p.start(ctx, &p.diode); err != nil {
 				return err
 			}
 			p.recordUnikraftBoot()
+			if p.fullUnikraft() {
+				return nil
+			}
 			control, err := p.diode.vm.NativeStorageControl()
 			if err != nil {
 				return err
@@ -589,9 +608,12 @@ func (p *protectedPair) bootstrapUnikraft(ctx context.Context) (result error) {
 		},
 		// Enter the real native Start and installation-receipt boundary.
 		startWorkload: func(ctx context.Context) protectedStartOutcome {
+			if p.unikraftControl != nil {
+				if err := p.unikraftControl.Err(); err != nil {
+					return protectedStartOutcome{err: fmt.Errorf("protected Unikraft storage control ended: %w", err)}
+				}
+			}
 			select {
-			case <-p.unikraftControl.Done():
-				return protectedStartOutcome{err: fmt.Errorf("protected Unikraft storage control ended: %w", p.unikraftControl.Err())}
 			case <-p.pair.unikraftConsole.Done():
 				return protectedStartOutcome{err: fmt.Errorf("protected Unikraft console ended: %w", p.pair.unikraftConsole.Err())}
 			default:
@@ -615,7 +637,7 @@ func (p *protectedPair) bootstrapUnikraft(ctx context.Context) (result error) {
 		steps.configureRelay = func(context.Context) error {
 			return prepared.Attach(p.workload.vm)
 		}
-		steps.waitReady = p.waitUnikraftProviders
+		steps.waitReady = p.finishUnikraftServices
 		steps.handoff = p.handoffUnikraft
 	}
 	// Report each gate result with the same run and participant identities.
@@ -637,29 +659,27 @@ const unikraftProviders = diodecontrol.GCSListener | diodecontrol.GCSRoot |
 	diodecontrol.LogListener | diodecontrol.LogRoot | diodecontrol.AttestReady |
 	diodecontrol.TimeRegistered | diodecontrol.TimeRoot
 
-// waitUnikraftProviders waits only for local providers and host-side root
-// endpoints. Neither a workload connection nor its native pipe can gate Start.
-func (p *protectedPair) waitUnikraftProviders(ctx context.Context) error {
+// finishUnikraftServices joins the offer-dependent boot export handshake and
+// other readiness gates after workload Start. This borrows only guest-side VM
+// state; the native owner can terminate both VMs independently of the wait.
+func (p *protectedPair) finishUnikraftServices(ctx context.Context) error {
 	ready, cancel := context.WithTimeout(ctx, protectedUnikraftReadyBudget)
 	defer cancel()
-	if err := p.waitUnikraftStatus(ready, unikraftProviders); err != nil {
+	if err := p.diode.vm.FinishProtectedApplianceStorage(ready); err != nil {
+		return fmt.Errorf("Unikraft native storage handshake: %w", err)
+	}
+	control, err := p.diode.vm.NativeStorageControl()
+	if err != nil {
 		return err
 	}
-	select {
-	case <-ready.Done():
-		return context.Cause(ready)
-	case <-p.timesync.rootConnected:
-		return context.Cause(ready)
-	}
+	p.unikraftControl = control
+	p.watchUnikraftService(control, "storage control")
+	return p.waitUnikraftWorkloadServices(ready)
 }
 
-// handoffUnikraft requires the native Start receipt, GCS bootstrap and host
-// log accept (already joined by Start), guest-side pairs and the actual native
-// time pipe before configuring storage/network and sealing backing admission.
+// handoffUnikraft configures storage and networking and seals admission after
+// run has joined both Starts, the storage handshake and service readiness.
 func (p *protectedPair) handoffUnikraft(ctx context.Context) error {
-	if err := p.waitUnikraftWorkloadServices(ctx); err != nil {
-		return err
-	}
 	if err := p.completeHandoff(ctx); err != nil {
 		return err
 	}
@@ -831,11 +851,15 @@ func (p *protectedPair) configureGCSRelay(ctx context.Context) error {
 	return nil
 }
 
-// start retains native dispatch through its actual return and receipt observation,
-// then releases nativeMu before ordinary GCS bootstrap. Guest bootstrap failure
-// cannot invalidate an already observed native result or delay native shutdown.
+// start retains native dispatch through receipt observation. The marked diode
+// defers guest storage explicitly; other starts join ordinary guest bootstrap
+// after releasing nativeMu.
 func (p *protectedPair) start(ctx context.Context, v *protectedVMAttempt) error {
-	outcome := p.startWithNativeCompletion(ctx, v, p.log, v.vm.StartWithNativeStartCompletion)
+	start := v.vm.StartWithNativeStartCompletion
+	if v == &p.diode && p.fullUnikraft() {
+		start = v.vm.StartProtectedApplianceWithNativeStartCompletion
+	}
+	outcome := p.startWithNativeCompletion(ctx, v, p.log, start)
 	if outcome.diagnosticErr != nil {
 		return errors.Join(outcome.err, outcome.diagnosticErr)
 	}
@@ -942,7 +966,7 @@ func (p *protectedPair) startWithNativeCompletion(ctx context.Context, v *protec
 			p.backing.MarkUnknown()
 			err = errors.New("protected Unikraft native Start returned without installation evidence")
 		}
-		if observed && v == &p.diode && err != nil {
+		if observed && v == &p.diode && err != nil && !p.fullUnikraft() {
 			err = fmt.Errorf("Unikraft native storage handshake: %w", err)
 		}
 		return protectedStartOutcome{called: true, err: err, diagnosticErr: logErr}

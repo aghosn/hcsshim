@@ -375,7 +375,11 @@ section 9's T1-T6 handoff rather than treating source acceptance as execution.
 The full HCS path requires an explicitly owned protected pair, mediated
 root/GCS, inherited workload logging, workload-only no-RP and a matched
 128-MiB/one-VP appliance package whose launch manifest measures
-`libukbus_vmbus.aegis_protected=1`. The hardened Linux workload imports the
+`libukbus_vmbus.aegis_protected=1` as a single plain token after `argv[0]`
+and before the first bare `--`. The shim rejects ambiguous boot tokens,
+including quoted or escaped selectors and separators, rather than choosing an
+owner the guest will not use. Ordinary `uvmboot` does not accept a marked
+appliance. The hardened Linux workload imports the
 diode's existing 32 MiB backing. Unmarked protected Unikraft still runs the
 console-gated bring-up probe: even successful workload Start is an error
 result with no sandbox or seals. Ordinary Unikraft keeps its original path.
@@ -388,15 +392,19 @@ These listeners are addressed to the diode runtime VM ID. GCS dynamic stdio
 retains its existing namespace. Ordinary and probe management stay on
 `0x50000001`, without the protected log listener.
 
-Native Bootstrap's validated installation receipt and management boot-export
-handshake precede workload Import. Before workload Start, the host prepares
-GCS/log listeners and checks local provider registration and root endpoints
-via the existing management session. This phase does not wait for the
-workload or its native time pipe. After Start, the owner requires the native
-Import receipt, GCS bootstrap, log setup, local peer observations and the
-separately accepted run-specific Windows time pipe. No phase substitutes
-console markers for native evidence or requires time convergence. Log loss
-after setup closes logs only; time or management/control loss stops the pair.
+Native Bootstrap's validated installation receipt supplies the lease required
+for workload Import. The owner transfers the prebound GCS and log listeners
+before workload Start. Neither the management boot-export handshake nor any
+guest readiness observation can gate dispatch: native offers the diode's
+root VMBus sibling descriptor only after both workers Start. The workload's
+private `SIBL` descriptor does not satisfy this barrier.
+
+After both native Starts, the owner joins the actual boot-export handshake,
+matching native Import receipt, GCS bootstrap, log setup, local and peer
+observations and separately accepted run-specific Windows time pipe. It holds
+no native ownership lock across the guest waits. No phase substitutes console
+markers for native evidence or requires time convergence. Log loss after
+setup closes logs only; time or management/control loss stops the pair.
 
 The owner configures workload networking and native live exports (layers and
 scratch), including immutable TCP port publication, then seals backing
