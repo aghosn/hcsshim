@@ -40,6 +40,20 @@ func unikraftTestParams() string {
 		" libukbus_vmbus.peer_mac=02:00:00:00:00:02"
 }
 
+// TestUnikraftManifestRejectsProtectedOwnerSelection checks that ordinary
+// uvmboot preflight cannot admit marked firmware on ordinary backing, while
+// leaving the equivalent unmarked appliance configuration usable.
+func TestUnikraftManifestRejectsProtectedOwnerSelection(t *testing.T) {
+	command := unikraftTestParams() + " libukbus_vmbus.gcs_relay=1 libukbus_vmbus.live_storage=1"
+	if _, err := parseUnikraftManifest(strings.NewReader(unikraftTestManifest(command + " --"))); err != nil {
+		t.Fatal(err)
+	}
+	config, err := parseUnikraftManifest(strings.NewReader(unikraftTestManifest(command + " libukbus_vmbus.aegis_protected=1 --")))
+	if config != nil || err == nil || !strings.Contains(err.Error(), "requires the protected pair owner") {
+		t.Fatalf("ordinary uvmboot admitted protected firmware: %+v, %v", config, err)
+	}
+}
+
 func TestUnikraftManifestAndStorageAssignments(t *testing.T) {
 	cfg, err := parseUnikraftManifest(strings.NewReader(unikraftTestManifest(unikraftTestParams())))
 	if err != nil {

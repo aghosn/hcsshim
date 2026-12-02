@@ -52,7 +52,13 @@ func EnsureUplinkNetwork() (*hcn.HostComputeNetwork, error) {
 	return network.Create()
 }
 
+// errUnikraftUplinkIncomplete distinguishes uncertain acquisition or failed
+// unwind from an ordinary setup error. Neither affects native backing release.
+var errUnikraftUplinkIncomplete = errors.New("Unikraft uplink acquisition or cleanup incomplete")
+
 // PrepareUnikraftUplink reserves the image's fixed address before VM creation.
+// On failure it tries to unwind known resources and identifies incomplete
+// acquisition or unwind in the returned error.
 func PrepareUnikraftUplink(name string, cfg *UnikraftNetwork) (_ *hcn.HostComputeEndpoint, _ func() error, resultErr error) {
 	if cfg == nil {
 		return nil, nil, errors.New("Unikraft uplink requires its launch configuration")
@@ -66,7 +72,8 @@ func PrepareUnikraftUplink(name string, cfg *UnikraftNetwork) (_ *hcn.HostComput
 		IpConfigurations: []hcn.IpConfig{{IpAddress: cfg.Uplink.String(), PrefixLength: 24}},
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("allocate configured Unikraft uplink %s: %w", cfg.Uplink, err)
+		// HCN can fail after creation while reading back the endpoint.
+		return nil, nil, fmt.Errorf("%w: allocate endpoint at %s: %w", errUnikraftUplinkIncomplete, cfg.Uplink, err)
 	}
 	var namespace *hcn.HostComputeNamespace
 	joined := false
@@ -83,12 +90,14 @@ func PrepareUnikraftUplink(name string, cfg *UnikraftNetwork) (_ *hcn.HostComput
 	}
 	defer func() {
 		if resultErr != nil {
-			resultErr = errors.Join(resultErr, cleanup())
+			resultErr = unwindUnikraftUplink(resultErr, cleanup)
 		}
 	}()
 	namespace, err = hcn.NewNamespace(hcn.NamespaceTypeGuest).Create()
 	if err != nil {
-		return nil, nil, err
+		// Successful endpoint removal cannot rule out a namespace whose
+		// creation succeeded but whose HCN readback failed.
+		return nil, nil, fmt.Errorf("%w: create namespace: %w", errUnikraftUplinkIncomplete, err)
 	}
 	if err := hcn.AddNamespaceEndpoint(namespace.Id, endpoint.Id); err != nil {
 		return nil, nil, err
@@ -103,6 +112,15 @@ func PrepareUnikraftUplink(name string, cfg *UnikraftNetwork) (_ *hcn.HostComput
 		return nil, nil, errors.New("HNS did not assign the address embedded in the Unikraft image")
 	}
 	return actual, cleanup, nil
+}
+
+// unwindUnikraftUplink preserves the original failure and marks incomplete
+// cleanup only if releasing known resources also fails.
+func unwindUnikraftUplink(setupErr error, release func() error) error {
+	if err := release(); err != nil {
+		return errors.Join(setupErr, fmt.Errorf("%w: unwind: %w", errUnikraftUplinkIncomplete, err))
+	}
+	return setupErr
 }
 
 // AttachUplink is deliberately diode-only; callers must never pass the workload.

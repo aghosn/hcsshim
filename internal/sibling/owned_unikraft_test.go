@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -641,9 +642,9 @@ func TestProtectedSharedOwnedUnikraftProbe(t *testing.T) {
 	}
 }
 
-// TestProtectedSharedOwnedUnikraftHandoff injects failures at the existing
-// startup phases. Only a native Start result followed by successful post-Start
-// checks and backing admission may return a live owner.
+// TestProtectedSharedOwnedUnikraftHandoff checks phase order and propagation of
+// failures at the existing startup seams. The timesync fixture exercises the
+// actual pre- and post-Start decisions separately from native VM operations.
 func TestProtectedSharedOwnedUnikraftHandoff(t *testing.T) {
 	phases := []string{"diode_prepare", "diode_create", "diode_listeners",
 		"diode_start_and_storage_handshake", "workload_create", "workload_gcs_relay",
@@ -685,23 +686,83 @@ func TestProtectedSharedOwnedUnikraftHandoff(t *testing.T) {
 	}
 }
 
-// TestProtectedSharedOwnedUnikraftTimesync forwards the accepted C fixture's
-// negotiation bytes through a real Windows message pipe and a stream socket.
-// The two connection milestones are independent. Malformed diode records or
-// native pipe EOF must stop the owner and interrupt the other pump.
+// unikraftStatusFixture serves staged protected observations through the real
+// management client, retaining its handshake, frame validation and correlation.
+func unikraftStatusFixture(t *testing.T, ctx context.Context, flags *atomic.Uint32) *diodecontrol.Client {
+	t.Helper()
+	host, guest := net.Pipe()
+	t.Cleanup(func() { _ = host.Close(); _ = guest.Close() })
+	// Serve only the boot capability and protected status operations used here.
+	go func() {
+		defer guest.Close()
+		for {
+			request, err := diodecontrol.ReadFrame(guest)
+			if err != nil {
+				return
+			}
+			var body []byte
+			switch {
+			case request.Header.Service == diodecontrol.Storage && request.Header.Operation == diodecontrol.Capabilities:
+				body = make([]byte, diodecontrol.CapabilitiesSize)
+				binary.LittleEndian.PutUint16(body[2:], diodecontrol.MaxExports)
+				binary.LittleEndian.PutUint16(body[4:], 1)
+				binary.LittleEndian.PutUint16(body[6:], diodecontrol.ExportSize)
+				binary.LittleEndian.PutUint32(body[8:], diodecontrol.StorageOperations)
+				binary.LittleEndian.PutUint32(body[12:], 512)
+			case request.Header.Service == diodecontrol.Protected && request.Header.Operation == diodecontrol.ServiceStatus:
+				body = make([]byte, diodecontrol.ProtectedStatusSize)
+				binary.LittleEndian.PutUint16(body, diodecontrol.ProtectedVersion)
+				binary.LittleEndian.PutUint32(body[4:], flags.Load())
+			default:
+				return
+			}
+			header := request.Header
+			header.Flags, header.Session, header.Length = diodecontrol.Response, 77, uint32(diodecontrol.HeaderSize+len(body))
+			reply, err := (diodecontrol.Frame{Header: header, Body: body}).MarshalBinary()
+			if err != nil {
+				return
+			}
+			if _, err := guest.Write(reply); err != nil {
+				return
+			}
+		}
+	}()
+	client, err := diodecontrol.NewClient(ctx, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+// TestProtectedSharedOwnedUnikraftTimesync requires both post-Start observations
+// and a Windows message pipe, after proving neither gates pre-Start. The relay
+// still carries the C fixture's negotiation after setup returns. Only owner
+// cancellation or transport loss stops the established pumps.
 func TestProtectedSharedOwnedUnikraftTimesync(t *testing.T) {
-	for _, lost := range []string{"bad-response", "native-pipe"} {
-		// Isolate each accepted transport and its terminal cause.
-		t.Run(lost, func(t *testing.T) {
+	const peers = diodecontrol.GCSPeer | diodecontrol.LogPeer | diodecontrol.TimePeer
+	for _, scenario := range []string{"missing-pipe", "bad-response", "native-pipe", "owner-cancel"} {
+		// Use independent streams and owner lifetime for each outcome.
+		t.Run(scenario, func(t *testing.T) {
 			ctx, stop := context.WithCancelCause(context.Background())
-			setup, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
+			setup, finishSetup := context.WithTimeout(ctx, 5*time.Second)
+			defer finishSetup()
 			id, err := guid.NewV4()
 			if err != nil {
 				t.Fatal(err)
 			}
 			pair := &Pair{done: make(chan struct{})}
-			p := &protectedPair{pair: pair, ctx: ctx, cancel: stop}
+			var flags atomic.Uint32
+			flags.Store(unikraftProviders)
+			p := &protectedPair{
+				pair: pair, ctx: ctx, cancel: stop, config: workloadVmbusNoRpConfigFixture(),
+				unikraftControl: unikraftStatusFixture(t, setup, &flags),
+			}
+			p.log, err = os.Create(filepath.Join(t.TempDir(), protectedPairLogName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.log.Close()
 			p.workload.options = testOptions()
 			p.workload.options.TimesyncRelayID = &id
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -718,24 +779,32 @@ func TestProtectedSharedOwnedUnikraftTimesync(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer peer.Close()
-			_ = peer.SetDeadline(time.Now().Add(4 * time.Second))
-			select {
-			case <-p.timesync.rootConnected:
-			case <-setup.Done():
-				t.Fatal("appliance socket was not accepted", context.Cause(setup))
+			_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
+			if err := p.waitUnikraftProviders(setup); err != nil {
+				t.Fatalf("pre-Start waited for more than registered providers and root socket: %v", err)
 			}
 			select {
 			case <-p.timesync.connected:
-				t.Fatal("root observation was used as native pipe readiness")
+				t.Fatal("time pipe connected before workload Start")
 			default:
+			}
+			// Start admits native pipe acquisition, not post-Start readiness.
+			close(p.timesync.startPipe)
+			if scenario == "missing-pipe" {
+				flags.Store(unikraftProviders | peers)
+				wait, cancel := context.WithTimeout(setup, 250*time.Millisecond)
+				defer cancel()
+				if err := p.waitUnikraftWorkloadServices(wait); !errors.Is(err, context.DeadlineExceeded) || !p.timesync.providerReady {
+					t.Fatalf("guest pairs without a native pipe must fail post-Start readiness: %v", err)
+				}
+				return
 			}
 			native, err := winio.ListenPipe(`\\.\pipe\hcs-timesync-`+strings.ToLower(id.String()), &winio.PipeConfig{MessageMode: true})
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer native.Close()
-			// Allow native acquisition at the workload Start gate.
-			close(p.timesync.startPipe)
+			// Interrupt the fixture's pipe accept if the bounded setup fails.
 			abortAccept := context.AfterFunc(setup, func() { _ = native.Close() })
 			producer, err := native.Accept()
 			abortAccept()
@@ -743,12 +812,27 @@ func TestProtectedSharedOwnedUnikraftTimesync(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer producer.Close()
-			_ = producer.SetDeadline(time.Now().Add(4 * time.Second))
-			p.timesync.providerReady = true
-			if err := p.timesync.waitReady(setup); err != nil {
+			_ = producer.SetDeadline(time.Now().Add(5 * time.Second))
+			select {
+			case <-p.timesync.connected:
+			case <-setup.Done():
+				t.Fatal("native time pipe connection was not published")
+			}
+			if scenario == "bad-response" {
+				flags.Store(unikraftProviders | diodecontrol.GCSPeer | diodecontrol.LogPeer)
+				wait, cancel := context.WithTimeout(setup, 250*time.Millisecond)
+				defer cancel()
+				if err := p.waitUnikraftWorkloadServices(wait); !errors.Is(err, context.DeadlineExceeded) || p.timesync.providerReady {
+					t.Fatalf("native pipe without the time peer must fail post-Start readiness: %v", err)
+				}
+			}
+			flags.Store(unikraftProviders | peers)
+			if err := p.waitUnikraftWorkloadServices(setup); err != nil {
 				t.Fatal(err)
 			}
+			finishSetup()
 
+			// Both directions must still carry records after setup is canceled.
 			request := [36]byte{10: 16, 16: 0xa1, 17: 3, 20: 1, 22: 1, 28: 3, 32: 4}
 			if err := timesync.WriteRecord(producer, request[:], timesync.Request); err != nil {
 				t.Fatal(err)
@@ -771,21 +855,64 @@ func TestProtectedSharedOwnedUnikraftTimesync(t *testing.T) {
 					t.Fatalf("response %d was not an intact native pipe message: %x %v", i, record[:n], err)
 				}
 			}
-			if lost == "native-pipe" {
+			stopCause := errors.New("fixture owner canceled")
+			switch scenario {
+			case "owner-cancel":
+				p.stop(stopCause)
+			case "native-pipe":
 				_ = producer.Close()
-			} else if _, err := peer.Write(request[:]); err != nil {
-				t.Fatal(err)
+			case "bad-response":
+				if _, err := peer.Write(request[:]); err != nil {
+					t.Fatal(err)
+				}
 			}
+			// The terminal deadline is independent of the owner whose
+			// cancellation we are observing.
+			terminal := time.NewTimer(5 * time.Second)
+			defer terminal.Stop()
 			select {
-			case <-pair.done:
-				<-ctx.Done()
-				if err := context.Cause(ctx); err == nil || !strings.Contains(err.Error(), "protected timesync") {
+			case <-ctx.Done():
+				if err := context.Cause(ctx); (scenario == "owner-cancel" && !errors.Is(err, stopCause)) ||
+					(scenario != "owner-cancel" && !strings.Contains(err.Error(), "protected timesync")) {
 					t.Fatalf("unexpected owner stop cause: %v", err)
 				}
-			case <-setup.Done():
-				t.Fatal("time transport failure did not stop the owner")
+			case <-terminal.C:
+				t.Fatal("established time relay did not stop")
+			}
+			// Observe stream closure before housekeeping joins either pump.
+			var one [1]byte
+			if _, err := peer.Read(one[:]); err != io.EOF {
+				t.Fatalf("time relay did not close the guest stream: %v", err)
+			}
+			if scenario != "native-pipe" {
+				if _, err := producer.Read(one[:]); err != io.EOF {
+					t.Fatalf("time relay did not close the native pipe: %v", err)
+				}
 			}
 		})
+	}
+}
+
+// TestProtectedSharedOwnedUnikraftUplinkUnwind distinguishes ordinary setup
+// errors from unresolved network housekeeping without acquiring HCN resources.
+func TestProtectedSharedOwnedUnikraftUplinkUnwind(t *testing.T) {
+	if endpoint, release, err := PrepareUnikraftUplink("fixture", nil); endpoint != nil ||
+		release != nil || err == nil || errors.Is(err, errUnikraftUplinkIncomplete) {
+		t.Fatalf("pre-acquisition failure was reported as uncertain: %v", err)
+	}
+	setupErr := errors.New("fixture rejected assigned IP")
+	unwindErr := errors.New("fixture endpoint deletion failed")
+	for _, want := range []error{nil, unwindErr} {
+		// Model only the result of releasing already known uplink resources.
+		var released bool
+		err := unwindUnikraftUplink(setupErr, func() error {
+			released = true
+			return want
+		})
+		if !released || !errors.Is(err, setupErr) || errors.Is(err, errUnikraftUplinkIncomplete) != (want != nil) ||
+			(want != nil && !errors.Is(err, want)) {
+			t.Fatalf("unexpected disposition after unwind %v: %v", want, err)
+		}
 	}
 }
 

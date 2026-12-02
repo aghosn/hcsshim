@@ -358,7 +358,9 @@ func pairOptions(base *uvm.OptionsLCOW, config *Config, group string, section *S
 
 // Start creates and bootstraps a pair in-process. Workload boot and diode root
 // provider bootstrap normally overlap: the workload cannot reach GCS without
-// root0. Protected Unikraft is instead a staged, error-only bring-up probe.
+// root0. Unmarked protected Unikraft is a staged, error-only bring-up probe.
+// Marked firmware uses the protected owner and hands off only after backing
+// admission is sealed.
 // Protected errors run the single cleanup decision; incomplete owners stay
 // retained in-process even when no sandbox task was published.
 func Start(ctx context.Context, base *uvm.OptionsLCOW, config *Config) (_ *Pair, resultErr error) {

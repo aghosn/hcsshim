@@ -125,11 +125,11 @@ func (p *Pair) prepareOwnedUnikraft(opts *uvm.OptionsLCOW, cfg *UnikraftConfig, 
 	if err := security.GrantVmGroupAccessWithMask(root, security.AccessMaskAll); err != nil {
 		return fmt.Errorf("grant access to permanent Unikraft boot root: %w", err)
 	}
-	if p.IsProtected() {
-		p.protected.uplinkAttempt = true
-	}
 	endpoint, cleanup, err := PrepareUnikraftUplink(opts.ID, cfg.Network)
 	if err != nil {
+		if p.IsProtected() && errors.Is(err, errUnikraftUplinkIncomplete) {
+			p.protected.unikraftUplinkErr = err
+		}
 		return err
 	}
 	p.uplinkCleanup = cleanup

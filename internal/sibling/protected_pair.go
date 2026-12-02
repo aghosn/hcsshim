@@ -67,6 +67,7 @@ type protectedPair struct {
 	diode              protectedVMAttempt
 	workload           protectedVMAttempt
 	uplinkAttempt      bool
+	unikraftUplinkErr  error // Startup's unresolved acquisition or unwind, not native backing state.
 	services           []*protectedService
 	timesync           *pairTimesync
 	log                *os.File
@@ -656,6 +657,18 @@ func (p *protectedPair) waitUnikraftProviders(ctx context.Context) error {
 // log accept (already joined by Start), guest-side pairs and the actual native
 // time pipe before configuring storage/network and sealing backing admission.
 func (p *protectedPair) handoffUnikraft(ctx context.Context) error {
+	if err := p.waitUnikraftWorkloadServices(ctx); err != nil {
+		return err
+	}
+	if err := p.completeHandoff(ctx); err != nil {
+		return err
+	}
+	return p.checkServices()
+}
+
+// waitUnikraftWorkloadServices gates handoffUnikraft on guest peer setup and
+// independent native time-pipe connectivity after successful workload Start.
+func (p *protectedPair) waitUnikraftWorkloadServices(ctx context.Context) error {
 	const connected = unikraftProviders | diodecontrol.GCSPeer | diodecontrol.LogPeer | diodecontrol.TimePeer
 	ready, cancel := context.WithTimeout(ctx, protectedUnikraftReadyBudget)
 	defer cancel()
@@ -672,13 +685,7 @@ func (p *protectedPair) handoffUnikraft(ctx context.Context) error {
 	}
 	_, err := fmt.Fprintf(p.log, "unikraft phase=native_time_pipe_connected run=%s vm=%s\n",
 		p.config.RunID, p.workload.options.ID)
-	if err != nil {
-		return err
-	}
-	if err := p.completeHandoff(ctx); err != nil {
-		return err
-	}
-	return p.checkServices()
+	return err
 }
 
 // waitUnikraftStatus polls only the versioned local observations on the boot
@@ -1437,6 +1444,7 @@ func (p *protectedPair) cleanup() {
 	} else if p.uplinkAttempt {
 		result = errors.Join(result, errors.New("protected uplink ownership is unknown"))
 	}
+	result = errors.Join(result, p.unikraftUplinkErr)
 	if p.diode.bundleOwned {
 		if p.applianceRootOwned {
 			if err := os.Remove(filepath.Join(p.diode.options.BundleDirectory, protectedUnikraftRootName)); err != nil && !errors.Is(err, os.ErrNotExist) {
