@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -545,63 +544,4 @@ func boot(source, expected, output string, timeout time.Duration, sibling siblin
 		err = ctx.Err()
 	}
 	return run, err
-}
-
-// LegacyMain preserves the historical discovery CLI; new callers use the JSON API.
-func LegacyMain() {
-	source := flag.String("vmgs", "", "Packaged direct-SNP VMGS template")
-	expected := flag.String("sha256", "", "Expected template SHA256")
-	output := flag.String("output", "results", "Local Windows results directory")
-	timeout := flag.Duration("timeout", 90*time.Second, "Boot and console timeout")
-	group := flag.String("sibling-group", "", "Existing mixed-pair sibling group GUID")
-	section := flag.String("sibling-section", "", "Existing shared section HCS object name")
-	length := flag.Int("sibling-length", 0, "Existing shared section length in bytes")
-	cpus := flag.Int("cpus", 1, "VP count (must match the IGVM; multi-VP requires explicit readiness markers)")
-	memory := flag.Int("memory", 34, "HCS memory in MiB, including the relocated VMSA granule")
-	manifest := flag.String("manifest", "", "IGVM launch manifest; infer resources and reject conflicting -cpus/-memory")
-	var markers markerFlags
-	flag.Var(&markers, "marker", "Required literal console marker; repeat for each VP and the ready barrier (SNP evidence is always required)")
-	flag.Parse()
-	if flag.NArg() != 0 || *source == "" || *expected == "" || *timeout < 15*time.Second || *timeout > 180*time.Second {
-		fmt.Fprintln(os.Stderr, "usage: unikraftboot -vmgs FILE -sha256 HASH [options]")
-		flag.PrintDefaults()
-		os.Exit(2)
-	}
-	if *manifest != "" {
-		manifestCPUs, manifestMemory, err := manifestResources(*manifest)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(2)
-		}
-		conflict := false
-		flag.Visit(func(f *flag.Flag) {
-			if f.Name == "cpus" && *cpus != manifestCPUs || f.Name == "memory" && *memory != manifestMemory {
-				conflict = true
-			}
-		})
-		if conflict {
-			fmt.Fprintln(os.Stderr, "-cpus/-memory conflicts with the IGVM launch manifest")
-			os.Exit(2)
-		}
-		*cpus, *memory = manifestCPUs, manifestMemory
-	}
-	options := bootOptions{CPUs: *cpus, MemoryMB: *memory, Markers: markers}
-	sibling := siblingOptions{Group: *group, Section: *section, Length: *length}
-	if err := options.validate(sibling); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
-	}
-	run, err := boot(*source, *expected, *output, *timeout, sibling, options)
-	fmt.Println("Results:", run)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-	if *group != "" {
-		fmt.Println("PASS: direct SNP sibling provider echoed 16 packets, received doorbells and cleaned up")
-	} else if len(markers) != 0 {
-		fmt.Println("PASS: direct SNP boot, required readiness markers and cleanup")
-	} else {
-		fmt.Println("PASS: direct SNP boot and root VMBus discovery (sibling link not tested)")
-	}
 }

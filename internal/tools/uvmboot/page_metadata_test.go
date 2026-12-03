@@ -43,7 +43,7 @@ func TestPageMetadataRequestedShareFailureAndRoleIsolation(t *testing.T) {
 		local := flag.NewFlagSet("lcow", flag.ContinueOnError)
 		local.String(pageMetadataOutputArgName, root, "")
 		local.String(siblingBusGuestModuleArgName, "sibling_bus.ko", "")
-		c := cli.NewContext(nil, local, nil)
+		c := testLaunchOptions(t, cli.NewContext(nil, local, nil))
 		share := &pageMetadataTestShare{fail: test.fail}
 		stage, err := stagePageMetadata(context.Background(), c, share, test.role)
 		if (err != nil) != test.fail || share.path != filepath.Join(root, test.name) {
@@ -128,7 +128,7 @@ func TestPageMetadataCLIOptInAndForwarding(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		c := cli.NewContext(nil, local, cli.NewContext(nil, global, nil))
+		c := testLaunchOptions(t, cli.NewContext(nil, local, cli.NewContext(nil, global, nil)))
 		err := preparePageMetadataOutput(c)
 		if (err != nil) != test.wantFail {
 			t.Fatalf("selected=%t relay=%t: %v", test.selected, test.relay, err)
@@ -141,7 +141,7 @@ func TestPageMetadataCLIOptInAndForwarding(t *testing.T) {
 			t.Fatal("omitted ordinary output created a writable share")
 		}
 		if test.selected && !test.wantFail {
-			run := c.String(pageMetadataOutputArgName)
+			run := c.PageMetadataOutput
 			if run == root || filepath.Dir(run) != root {
 				t.Fatal("collector did not receive the isolated run directory")
 			}
@@ -164,7 +164,7 @@ func TestPageMetadataProtectedRelay(t *testing.T) {
 		if selected {
 			args = append(args, "--"+pageMetadataOutputArgName, root)
 		}
-		c := storageTestContext(t, args...)
+		c := testLaunchOptions(t, storageTestContext(t, args...))
 		if err := preparePageMetadataOutput(c); err != nil {
 			t.Fatal(err)
 		}
@@ -176,7 +176,7 @@ func TestPageMetadataProtectedRelay(t *testing.T) {
 			t.Fatal(err)
 		}
 		if selected {
-			run := c.String(pageMetadataOutputArgName)
+			run := c.PageMetadataOutput
 			if filepath.Dir(run) != root || share.path != filepath.Join(run, "workload") {
 				t.Fatal("protected relay lost per-run/per-role export")
 			}
@@ -186,22 +186,21 @@ func TestPageMetadataProtectedRelay(t *testing.T) {
 	}
 }
 
-// TestPageMetadataUnsupportedProfiles keeps requested output out of appliances,
-// OpenShell and benchmarks even when their other interactive settings match.
+// TestPageMetadataUnsupportedProfiles keeps requested output out of appliances
+// even when their other interactive settings match.
 func TestPageMetadataUnsupportedProfiles(t *testing.T) {
 	previousGCS := useGCS
 	useGCS = true
 	// Restore the serial CLI fixture's process-wide GCS selection.
 	defer func() { useGCS = previousGCS }()
 	for _, option := range []string{
-		unikraftPackageArgName, siblingOpenShellBundleArgName,
-		networkBenchmarkScriptArgName, storageBenchmarkScriptArgName,
+		unikraftPackageArgName,
 	} {
 		root := t.TempDir()
 		c := storageTestContext(t, "--"+siblingInteractiveArgName, "--"+siblingDiodeUplinkArgName,
 			"--"+siblingBusGuestModuleArgName, "sibling_bus.ko",
 			"--"+pageMetadataOutputArgName, root, "--"+option, "fixture")
-		if err := preparePageMetadataOutput(c); err == nil {
+		if err := preparePageMetadataOutput(testLaunchOptions(t, c)); err == nil {
 			t.Fatalf("accepted output for %s", option)
 		}
 		if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {

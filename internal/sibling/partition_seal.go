@@ -60,12 +60,16 @@ func writeSealFrame(w io.Writer, payload []byte) error {
 // RequestPartitionSeal sends one exact mask to the live role owner, without a
 // retry or console. A lost/malformed reply after sending leaves effects unknown.
 // There is no client completion timeout that could be mistaken for native abort.
-func RequestPartitionSeal(role string, mask uint64) (*PartitionSealResult, error) {
+func RequestPartitionSeal(session *ControlSessionState, role string, mask uint64) (*PartitionSealResult, error) {
 	if !validSealRole(role) {
 		return nil, errors.New("partition seal requires diode or workload")
 	}
+	path, err := session.Pipe(role)
+	if err != nil {
+		return nil, err
+	}
 	timeout := 5 * time.Second
-	conn, err := winio.DialPipe(`\\.\pipe\sibling-`+role, &timeout)
+	conn, err := winio.DialPipe(path, &timeout)
 	if err != nil {
 		return nil, fmt.Errorf("connect to protected %s owner: %w", role, err)
 	}
@@ -79,6 +83,9 @@ func RequestPartitionSeal(role string, mask uint64) (*PartitionSealResult, error
 	result, err := readPartitionSealResult(conn, role, mask)
 	if err != nil {
 		return nil, fmt.Errorf("seal response lost or invalid; submission/effects unknown, do not automatically retry: %w", err)
+	}
+	if result.VMID != "" && result.VMID != session.VMs[role] {
+		return result, errors.New("seal response VM differs from the saved session; submission/effects unknown, do not automatically retry")
 	}
 	if result.Outcome != "completed" {
 		return result, fmt.Errorf("partition seal %s (dispatched=%t): %s", result.Outcome, result.Dispatched, result.Error)

@@ -14,7 +14,6 @@ import (
 	hcsschema "github.com/Microsoft/hcsshim/internal/hcs/schema2"
 	"github.com/Microsoft/hcsshim/internal/protocol/guestrequest"
 	"github.com/Microsoft/hcsshim/internal/sibling"
-	"github.com/urfave/cli"
 )
 
 const unikraftPackageArgName = "unikraft-diode-package"
@@ -31,25 +30,24 @@ func parseUnikraftManifest(reader io.Reader) (*unikraftConfig, error) {
 	return &unikraftConfig{config}, nil
 }
 
-func loadUnikraftConfig(c *cli.Context, plan *siblingStoragePlan) (*unikraftConfig, error) {
-	directory := c.String(unikraftPackageArgName)
+func loadUnikraftConfig(c *launchOptions, plan *siblingStoragePlan) (*unikraftConfig, error) {
+	directory := c.UnikraftPackage
 	if directory == "" {
 		return nil, nil
 	}
-	if !useGCS || !c.Bool(securityHardwareFlag) || !c.Bool(sharedMemoryTwoUVMArgName) ||
-		c.GlobalInt(countArgName) != 2 || c.GlobalInt(parallelArgName) != 2 ||
-		c.Uint64(sharedMemorySizeArgName) != 32*1024*1024 || c.String(siblingBusGuestModuleArgName) == "" {
+	if !c.GCS || !c.SecurityHardware || !c.SharedMemoryTwoUVM ||
+		c.Count != 2 || c.Parallel != 2 ||
+		c.SharedMemorySize != 32*1024*1024 || c.SiblingBusGuestModule == "" {
 		return nil, errors.New("unikraft diode requires an SNP/GCS two-VM sibling pair, a 32 MiB section and sibling-bus module")
 	}
 	for _, flag := range []string{sharedMemoryGuestModuleArgName, sharedMemoryMappingOnlyArgName,
-		sharedMemoryGuestInventoryArgName, siblingOpenShellBundleArgName, baselineNICArgName, baselinePairArgName,
+		sharedMemoryGuestInventoryArgName, siblingVsockOnlyArgName, baselineNICArgName, baselinePairArgName,
 		scsiMountsArgName, vpmemMountsArgName} {
-		if c.IsSet(flag) {
+		if c.isSet(flag) {
 			return nil, fmt.Errorf("unikraft diode does not support --%s", flag)
 		}
 	}
-	if !c.Bool(siblingInteractiveArgName) && !c.IsSet(execCommandLineArgName) && !c.IsSet(execFileArgName) &&
-		c.String(networkBenchmarkScriptArgName) == "" && c.String(storageBenchmarkScriptArgName) == "" {
+	if !c.SiblingInteractive && !c.isSet(execCommandLineArgName) && !c.isSet(execFileArgName) {
 		return nil, errors.New("unikraft pair requires --sibling-interactive or an explicit workload --exec/--exec-file test")
 	}
 	file, err := os.Open(filepath.Join(directory, "launch-manifest.json"))
@@ -61,15 +59,15 @@ func loadUnikraftConfig(c *cli.Context, plan *siblingStoragePlan) (*unikraftConf
 	if err != nil {
 		return nil, err
 	}
-	if err := validateUnikraftResources(c, cfg.MemoryMB); err != nil {
+	if err := validateLaunchUnikraftResources(c, cfg.MemoryMB); err != nil {
 		return nil, err
 	}
-	if cfg.GCSRelay != c.Bool(siblingGCSRelayArgName) {
+	if cfg.GCSRelay != c.SiblingGCSRelay {
 		return nil, errors.New("Unikraft firmware gcs_relay selection must match --sibling-gcs-relay; no direct-GCS fallback")
 	}
-	inputs := []string{filepath.Join(directory, "guest.vmgs"), c.String(siblingBusGuestModuleArgName)}
+	inputs := []string{filepath.Join(directory, "guest.vmgs"), c.SiblingBusGuestModule}
 	if plan != nil {
-		inputs = append(inputs, filepath.Join(filepath.Dir(c.String(siblingBusGuestModuleArgName)), "diode_storage_test"))
+		inputs = append(inputs, filepath.Join(filepath.Dir(c.SiblingBusGuestModule), "diode_storage_test"))
 	}
 	for _, path := range inputs {
 		info, err := os.Stat(path)
@@ -80,18 +78,8 @@ func loadUnikraftConfig(c *cli.Context, plan *siblingStoragePlan) (*unikraftConf
 			return nil, fmt.Errorf("missing regular, nonempty input %s", path)
 		}
 	}
-	if c.Bool(siblingDiodeUplinkArgName) != (cfg.Network != nil) {
+	if c.SiblingDiodeUplink != (cfg.Network != nil) {
 		return nil, errors.New("--sibling-diode-uplink must match networking in the Unikraft manifest")
-	}
-	if c.String(networkBenchmarkScriptArgName) != "" && cfg.Network == nil {
-		return nil, errors.New("Unikraft network benchmark requires networking")
-	}
-	if c.String(networkBenchmarkScriptArgName) != "" && cfg.Idle != networkBenchmarkDiodeIdlePolicy(c) {
-		return nil, fmt.Errorf("Unikraft firmware idle=%s does not match benchmark diode idle=%s", cfg.Idle, networkBenchmarkDiodeIdlePolicy(c))
-	}
-	if c.String(storageBenchmarkScriptArgName) != "" &&
-		(cfg.Network != nil || cfg.Idle != storageBenchmarkDiodeIdlePolicy(c)) {
-		return nil, errors.New("Unikraft storage firmware must be network-free and match the requested idle policy")
 	}
 	if _, _, err := cfg.storageDevices(plan); err != nil {
 		return nil, err

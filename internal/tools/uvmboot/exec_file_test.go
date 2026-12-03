@@ -26,7 +26,7 @@ func newExecTestContext(t *testing.T, args ...string) *cli.Context {
 func TestLoadExecCommandDirect(t *testing.T) {
 	c := newExecTestContext(t, "-exec", "echo direct")
 
-	command, err := loadExecCommand(c)
+	command, err := loadExecCommand(testLaunchOptions(t, c))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +42,7 @@ func TestLoadExecCommandFileNormalizesCRLF(t *testing.T) {
 	}
 	c := newExecTestContext(t, "-exec-file", path)
 
-	command, err := loadExecCommand(c)
+	command, err := loadExecCommand(testLaunchOptions(t, c))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestLoadExecCommandRejectsBothSources(t *testing.T) {
 		"inventory.sh",
 	)
 
-	if _, err := loadExecCommand(c); err == nil {
+	if _, err := loadExecCommand(testLaunchOptions(t, c)); err == nil {
 		t.Fatal("expected mutually exclusive exec source error")
 	}
 }

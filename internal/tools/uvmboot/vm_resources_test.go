@@ -14,7 +14,7 @@ import (
 
 func resourceTestContext(t *testing.T, values map[string]string) *cli.Context {
 	t.Helper()
-	c := benchmarkTestContext(t)
+	c := lcowTestContext(t)
 	for name, value := range values {
 		if err := c.GlobalSet(name, value); err != nil {
 			t.Fatal(err)
@@ -45,9 +45,6 @@ func TestVMResourceListsOverrideScalarDefaultsForLCOWAndWCOW(t *testing.T) {
 			if options.ProcessorCount != expected.ProcessorCount || options.MemorySizeInMB != expected.MemoryMB {
 				t.Fatalf("%s resources = %d/%d, expected %+v", id, options.ProcessorCount, options.MemorySizeInMB, expected)
 			}
-		}
-		if got := requestedVMProcessors(c, id); got != uint64(expected.ProcessorCount) {
-			t.Fatalf("%s requested processors = %d", id, got)
 		}
 	}
 }
@@ -138,21 +135,6 @@ func TestUnikraftExplicitResourcesMatchImageWithoutConstrainingWorkload(t *testi
 		err := validateUnikraftResources(c, 128)
 		if (err != nil) != (test.want != "") || (err != nil && !strings.Contains(err.Error(), test.want)) {
 			t.Fatalf("flags %v: error %v, want %q", test.values, err, test.want)
-		}
-	}
-}
-
-func TestBenchmarkResourcesValidateEachRequestedCount(t *testing.T) {
-	for _, test := range []struct {
-		cpus string
-		want bool
-	}{
-		{"1,1", true}, {"1,2", true}, {"2,1", true}, {"2,2", true},
-		{"3,1", false}, {"1,3", false}, {"0,2", false},
-	} {
-		c := resourceTestContext(t, map[string]string{countArgName: "2", vmCPUsArgName: test.cpus})
-		if err := validateBenchmarkVMResources(c); (err == nil) != test.want {
-			t.Fatalf("CPUs %s: %v", test.cpus, err)
 		}
 	}
 }

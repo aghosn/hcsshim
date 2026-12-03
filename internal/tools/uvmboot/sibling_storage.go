@@ -15,8 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/urfave/cli"
-
 	"github.com/Microsoft/hcsshim/internal/protocol/guestrequest"
 	"github.com/Microsoft/hcsshim/internal/sibling"
 	"github.com/Microsoft/hcsshim/internal/uvm"
@@ -46,34 +44,34 @@ type siblingStorageDisk struct {
 // loadSiblingStoragePlan decodes export inputs without attaching disks. Protected
 // combined runs use their own root-only contract, never ordinary proof mode;
 // runProtectedSibling remains responsible for runtime ownership and admission.
-func loadSiblingStoragePlan(c *cli.Context) (*siblingStoragePlan, error) {
-	protected := c.Bool(protectedSharedMemoryArgName)
+func loadSiblingStoragePlan(c *launchOptions) (*siblingStoragePlan, error) {
+	protected := c.ProtectedSharedMemory
 	if protected {
 		if _, err := classifyProtectedSiblingProfile(c); err != nil {
 			return nil, err
 		}
 	}
-	if !c.IsSet(siblingStorageBackendsArgName) {
-		if c.Bool(siblingStorageRootArgName) {
+	if !c.isSet(siblingStorageBackendsArgName) {
+		if c.SiblingStorageRoot {
 			return nil, fmt.Errorf("--%s requires --%s", siblingStorageRootArgName, siblingStorageBackendsArgName)
 		}
-		if c.Bool(validateStorageBackendsArgName) {
+		if c.ValidateStorageBackends {
 			return nil, fmt.Errorf("--%s requires --%s", validateStorageBackendsArgName, siblingStorageBackendsArgName)
 		}
 		return nil, nil
 	}
-	if !protected && !c.Bool(validateStorageBackendsArgName) && (!useGCS || !c.Bool(sharedMemoryTwoUVMArgName) ||
-		c.GlobalInt(countArgName) != 2 || c.GlobalInt(parallelArgName) != 2 ||
-		c.String(siblingBusGuestModuleArgName) == "") {
+	if !protected && !c.ValidateStorageBackends && (!c.GCS || !c.SharedMemoryTwoUVM ||
+		c.Count != 2 || c.Parallel != 2 ||
+		c.SiblingBusGuestModule == "") {
 		return nil, fmt.Errorf("--%s requires a two-VM sibling pair with a GCS workload and --%s",
 			siblingStorageBackendsArgName, siblingBusGuestModuleArgName)
 	}
-	if c.IsSet(scsiMountsArgName) || c.IsSet(vpmemMountsArgName) ||
-		c.Bool(sharedMemoryMappingOnlyArgName) || c.Bool(sharedMemoryGuestInventoryArgName) {
+	if c.isSet(scsiMountsArgName) || c.isSet(vpmemMountsArgName) ||
+		c.SharedMemoryMappingOnly || c.SharedMemoryGuestInventory {
 		return nil, fmt.Errorf("--%s is incompatible with ordinary disk mounts and mapping-only/inventory modes",
 			siblingStorageBackendsArgName)
 	}
-	path := c.String(siblingStorageBackendsArgName)
+	path := c.SiblingStorageBackends
 	if path == "" {
 		return nil, fmt.Errorf("--%s requires a JSON file", siblingStorageBackendsArgName)
 	}
@@ -87,14 +85,10 @@ func loadSiblingStoragePlan(c *cli.Context) (*siblingStoragePlan, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load sibling storage backend plan %q: %w", path, err)
 	}
-	if c.Bool(siblingStorageRootArgName) {
-		unikraftBenchmark := c.String(unikraftPackageArgName) != "" &&
-			c.String(networkBenchmarkScriptArgName) != ""
-		if !c.Bool(securityHardwareFlag) || c.IsSet(noVerityBoot) ||
-			(!c.Bool(siblingInteractiveArgName) && !unikraftBenchmark) ||
-			(c.String(networkBenchmarkScriptArgName) != "" && !unikraftBenchmark) ||
-			c.String(siblingOpenShellBundleArgName) != "" {
-			return nil, errors.New("sibling root requires an interactive SNP dm-verity pair without benchmarks or OpenShell")
+	if c.SiblingStorageRoot {
+		if !c.SecurityHardware || c.isSet(noVerityBoot) ||
+			!c.SiblingInteractive {
+			return nil, errors.New("sibling root requires an interactive SNP dm-verity pair")
 		}
 		if err := validateSiblingRootPlan(plan); err != nil {
 			return nil, err

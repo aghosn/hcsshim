@@ -136,31 +136,6 @@ func setVMResources(c *cli.Context, options *uvm.Options) error {
 	return nil
 }
 
-// Callers validate the complete resource lists before allocating any resources.
-func requestedVMProcessors(c *cli.Context, id string) uint64 {
-	resources, err := resolvedVMResources(c)
-	if err != nil {
-		return 0
-	}
-	index, err := vmIndex(id, len(resources))
-	if err != nil {
-		return 0
-	}
-	return uint64(resources[index].ProcessorCount)
-}
-
-func validateBenchmarkVMResources(c *cli.Context) error {
-	if err := validateVMResources(c); err != nil {
-		return err
-	}
-	for i := 0; i < c.GlobalInt(countArgName); i++ {
-		if processors := requestedVMProcessors(c, fmt.Sprintf("uvmboot-%d", i)); processors != 1 && processors != 2 {
-			return fmt.Errorf("benchmark VM %d requires one or two requested VPs, got %d", i, processors)
-		}
-	}
-	return nil
-}
-
 func validateUnikraftResources(c *cli.Context, memoryMB uint64) error {
 	if err := validateVMResources(c); err != nil {
 		return err

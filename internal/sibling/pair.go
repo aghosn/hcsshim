@@ -258,6 +258,7 @@ type Pair struct {
 	diodeCloser       io.Closer
 	sectionCloser     io.Closer
 	interactiveCloser io.Closer
+	controlSession    *ControlSession
 }
 
 // SealPartition binds a runtime request to this protected owner, never a saved
@@ -360,6 +361,9 @@ func Start(ctx context.Context, base *uvm.OptionsLCOW, config *Config) (_ *Pair,
 	config, err := config.validatedCopy()
 	if err != nil {
 		return nil, err
+	}
+	if config.Interactive && !filepath.IsAbs(config.directory) {
+		return nil, errors.New("interactive sibling pairs require a file-loaded config with a control session directory")
 	}
 	if config.ProtectedShared {
 		pair, err := startProtectedPair(ctx, base, config)
@@ -569,7 +573,7 @@ func Start(ctx context.Context, base *uvm.OptionsLCOW, config *Config) (_ *Pair,
 		return nil, err
 	}
 	if config.Interactive {
-		pair.interactiveCloser, err = startPairShells(pair)
+		pair.interactiveCloser, err = startPairShells(pair, config.directory)
 		if err != nil {
 			return nil, fmt.Errorf("start sibling interactive shells: %w", err)
 		}
@@ -741,6 +745,9 @@ func (p *Pair) close(cause error) error {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			p.closeErr = errors.Join(p.closeErr, p.cpuGroups.Close(ctx))
+		}
+		if p.controlSession != nil {
+			p.closeErr = errors.Join(p.closeErr, p.controlSession.Close())
 		}
 	})
 	return p.closeErr

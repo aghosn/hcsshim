@@ -25,9 +25,9 @@ func TestProtectedSiblingRejectsUnsupportedUpstreamModes(t *testing.T) {
 	useGCS = true
 	defer func() { useGCS = previousGCS }()
 	for _, test := range []struct{ name, value string }{
-		{baselineVsockArgName, "runtime"},
-		{networkBenchmarkSMTOffPlacementArgName, "true"},
-		{storageBenchmarkIdleArgName, "halt"},
+		{baselineNICArgName, "tool"},
+		{baselinePairArgName, "tool"},
+		{siblingTestsArgName, "checks"},
 	} {
 		t.Run(test.name+"="+test.value, func(t *testing.T) {
 			global := flag.NewFlagSet("global", flag.ContinueOnError)
@@ -51,7 +51,7 @@ func TestProtectedSiblingRejectsUnsupportedUpstreamModes(t *testing.T) {
 				}
 			}
 			c := cli.NewContext(nil, local, cli.NewContext(nil, global, nil))
-			err := validateProtectedSiblingCLI(c)
+			err := validateProtectedSiblingCLI(testLaunchOptions(t, c))
 			if err == nil || !strings.Contains(err.Error(), "--"+test.name+" is incompatible") {
 				t.Fatalf("unsupported mode reached artifact/resource preparation: %v", err)
 			}
@@ -122,7 +122,7 @@ func TestProtectedSiblingProfilesPreflight(t *testing.T) {
 				t.Fatal("legacy fixture lost its 2-MiB launcher geometry")
 			}
 		}
-		profile, err := preflightProtectedSiblingProfile(c)
+		profile, err := preflightProtectedSiblingProfile(testLaunchOptions(t, c))
 		want := protectedSiblingDirectRoot
 		if combined {
 			want = protectedSiblingMediatedRoot
@@ -130,11 +130,11 @@ func TestProtectedSiblingProfilesPreflight(t *testing.T) {
 		if err != nil || profile != want || c.Bool(sharedMemoryTwoUVMArgName) {
 			t.Fatalf("combined=%t: profile=%v err=%v (must not enable proof mode)", combined, profile, err)
 		}
-		if err := validateProtectedSiblingCLI(c); err != nil {
+		if err := validateProtectedSiblingCLI(testLaunchOptions(t, c)); err != nil {
 			t.Fatalf("supported profile did not reach protected owner admission: %v", err)
 		}
 		for i, id := range []string{"uvmboot-0", "uvmboot-1"} {
-			options, err := createLCOWOptions(context.Background(), c, id)
+			options, err := createLCOWOptions(context.Background(), testLaunchOptions(t, c), id)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -187,8 +187,7 @@ func TestProtectedSiblingProfileSelections(t *testing.T) {
 		{"mapping", true, []string{"--" + sharedMemoryMappingOnlyArgName}, true},
 		{"inventory", true, []string{"--" + sharedMemoryGuestInventoryArgName}, true},
 		{"unikraft", true, []string{"--" + unikraftPackageArgName, "package"}, true},
-		{"openshell", true, []string{"--" + siblingOpenShellBundleArgName, "bundle"}, true},
-		{"benchmark", true, []string{"--" + networkBenchmarkScriptArgName, "benchmark"}, true},
+		{"vsock-only", true, []string{"--" + siblingVsockOnlyArgName}, true},
 		{"no-snp", true, []string{"--" + securityHardwareFlag + "=false"}, true},
 		{"no-protected", true, []string{"--" + protectedSharedMemoryArgName + "=false"}, true},
 		{"wrong-root-fs", true, []string{"--" + rootFSTypeArgName, "vhd"}, true},
@@ -197,7 +196,7 @@ func TestProtectedSiblingProfileSelections(t *testing.T) {
 		{"no-verity", true, []string{"--" + noVerityBoot}, true},
 	} {
 		c := storageTestContext(t, append(protectedSiblingTestArgs(t, test.combined), test.args...)...)
-		_, err := classifyProtectedSiblingProfile(c)
+		_, err := classifyProtectedSiblingProfile(testLaunchOptions(t, c))
 		if (err != nil) != test.fail {
 			t.Fatalf("%s: error=%v, want failure=%t", test.name, err, test.fail)
 		}
@@ -216,12 +215,12 @@ func TestProtectedSiblingProfileWorkerConstraints(t *testing.T) {
 		if err := c.GlobalSet(name, "1"); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := classifyProtectedSiblingProfile(c); err == nil {
+		if _, err := classifyProtectedSiblingProfile(testLaunchOptions(t, c)); err == nil {
 			t.Fatalf("accepted one-worker %s", name)
 		}
 	}
 	useGCS = false
-	if _, err := classifyProtectedSiblingProfile(storageTestContext(t, protectedSiblingTestArgs(t, true)...)); err == nil {
+	if _, err := classifyProtectedSiblingProfile(testLaunchOptions(t, storageTestContext(t, protectedSiblingTestArgs(t, true)...))); err == nil {
 		t.Fatal("accepted protected root/relay without GCS")
 	}
 }
@@ -239,7 +238,7 @@ func TestProtectedSiblingProfileArtifacts(t *testing.T) {
 		if err := os.Remove(filepath.Join(c.String(bootFilesPathArgName), name)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := preflightProtectedSiblingProfile(c); err == nil {
+		if _, err := preflightProtectedSiblingProfile(testLaunchOptions(t, c)); err == nil {
 			t.Fatalf("accepted missing required artifact %s", name)
 		}
 	}
@@ -261,7 +260,7 @@ func TestProtectedSiblingProfilePreservesPartitionMasks(t *testing.T) {
 					"--"+workloadPartitionSealMaskArgName, value)
 			}
 			c := storageTestContext(t, args...)
-			if _, err := classifyProtectedSiblingProfile(c); err != nil {
+			if _, err := classifyProtectedSiblingProfile(testLaunchOptions(t, c)); err != nil {
 				t.Fatal(err)
 			}
 			var want uint64

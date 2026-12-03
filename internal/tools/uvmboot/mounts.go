@@ -16,7 +16,11 @@ import (
 )
 
 func mountSCSI(ctx context.Context, c *cli.Context, vm *uvm.UtilityVM) error {
-	for _, m := range parseMounts(ctx, c, scsiMountsArgName) {
+	return mountSCSIEntries(ctx, parseMounts(ctx, c, scsiMountsArgName), vm)
+}
+
+func mountSCSIEntries(ctx context.Context, mounts []mount, vm *uvm.UtilityVM) error {
+	for _, m := range mounts {
 		if m.guest != "" {
 			return fmt.Errorf("scsi mount %s: guest path must be empty", m.host)
 		}
@@ -51,7 +55,11 @@ func shareFiles(ctx context.Context, c *cli.Context, vm *uvm.UtilityVM) error {
 }
 
 func shareFilesLCOW(ctx context.Context, c *cli.Context, vm *uvm.UtilityVM) error {
-	for _, s := range parseMounts(ctx, c, shareFilesArgName) {
+	return shareFileEntriesLCOW(ctx, parseMounts(ctx, c, shareFilesArgName), vm)
+}
+
+func shareFileEntriesLCOW(ctx context.Context, shares []mount, vm *uvm.UtilityVM) error {
+	for _, s := range shares {
 		if s.guest == "" {
 			return fmt.Errorf("file shares %q has invalid quest destination: %q", s.host, s.guest)
 		}
@@ -73,7 +81,11 @@ func mountVPMem(ctx context.Context, c *cli.Context, vm *uvm.UtilityVM) error {
 	if !c.IsSet(vpmemMountsArgName) {
 		return nil
 	}
-	for _, p := range c.StringSlice(vpmemMountsArgName) {
+	return mountVPMemEntries(ctx, c.StringSlice(vpmemMountsArgName), vm)
+}
+
+func mountVPMemEntries(ctx context.Context, paths []string, vm *uvm.UtilityVM) error {
+	for _, p := range paths {
 		if _, err := vm.AddVPMem(ctx, p); err != nil {
 			return fmt.Errorf("could not mount VPMem device: %w", err)
 		}

@@ -82,10 +82,10 @@ func joinedGuestCommand(ctx context.Context, vm *uvm.UtilityVM, script string, o
 	return command
 }
 
-// NewJoinedGuestCommand reuses Cmd's joined lifetime for protected direct guest
-// borrowers. The caller retains vm and joins any external input producer.
-func NewJoinedGuestCommand(ctx context.Context, vm *uvm.UtilityVM, name string, args ...string) *cmd.Cmd {
-	command := cmd.CommandContext(ctx, contextHost{vm, ctx}, name, args...)
+// NewJoinedGuestCommand retains the process through command-owned callbacks.
+// The caller retains host and joins any external input producer.
+func NewJoinedGuestCommand(ctx context.Context, host cow.ProcessHost, name string, args ...string) *cmd.Cmd {
+	command := cmd.CommandContext(ctx, contextHost{host, ctx}, name, args...)
 	command.JoinBackgroundOperations = true
 	command.CopyAfterExitTimeout = 5 * time.Second
 	return command
