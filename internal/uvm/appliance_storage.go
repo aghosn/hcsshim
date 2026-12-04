@@ -74,9 +74,10 @@ func verifyApplianceExports(opts *LCOWApplianceOptions, exports []diodecontrol.E
 	return nil
 }
 
-// FinishProtectedApplianceStorage joins the existing boot export handshake
-// after the protected owner has started both participants. Only that owner
-// calls it, once, and retains VM resources through return, even on cancellation.
+// FinishProtectedApplianceStorage accepts the diode's management connection and
+// verifies that it exports the workload's read-only boot disk. The shim calls
+// this once after both VMs have started and retains them until it returns, even
+// if setup is canceled.
 func (uvm *UtilityVM) FinishProtectedApplianceStorage(ctx context.Context) error {
 	opts, ok := uvm.createOpts.(*OptionsLCOW)
 	if !ok || opts.Appliance == nil || !opts.Appliance.ProtectedServices ||

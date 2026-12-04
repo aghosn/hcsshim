@@ -119,10 +119,10 @@ func (uvm *UtilityVM) StartWithNativeStartCompletion(ctx context.Context, connec
 	return uvm.startWithNativeStartCompletion(ctx, connectionTimeout, nativeComplete, false)
 }
 
-// StartProtectedApplianceWithNativeStartCompletion starts the marked diode
-// without waiting for its guest storage handshake. Its protected owner must
-// observe the native receipt here and call FinishProtectedApplianceStorage
-// only after dispatching the workload that triggers the sibling offer.
+// StartProtectedApplianceWithNativeStartCompletion starts the Unikraft diode
+// with protected services. The shim checks the HCS installation receipt here,
+// but calls FinishProtectedApplianceStorage only after starting the workload:
+// the diode needs the sibling connection to report its boot disk export.
 func (uvm *UtilityVM) StartProtectedApplianceWithNativeStartCompletion(ctx context.Context, connectionTimeout time.Duration, nativeComplete func(context.Context, error) error) error {
 	opts, ok := uvm.createOpts.(*OptionsLCOW)
 	if !ok || opts.Appliance == nil || !opts.Appliance.ProtectedServices ||

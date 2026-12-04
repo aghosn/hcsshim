@@ -33,8 +33,8 @@ type pairTimesync struct {
 	output        *io.PipeWriter
 	connected     chan struct{}
 	processExited chan struct{}
-	rootConnected chan struct{} // Appliance socket accepted, independent of the native pipe.
-	startPipe     chan struct{} // Appliance workload Start gate passed.
+	rootConnected chan struct{} // The shim has accepted the diode's timesync HvSocket.
+	startPipe     chan struct{} // The shim is about to start the workload VM.
 	providerReady bool          // Published by bootstrap before seal/handoff checks.
 	workers       sync.WaitGroup
 	waitErr       error // Read only after workers join.
@@ -161,8 +161,9 @@ func (p *protectedPair) startTimesync(setup context.Context) error {
 	return nil
 }
 
-// startUnikraftTimesync owns the prebound diode listener. It accepts the
-// appliance leg immediately, but the native pipe belongs to workload Start.
+// startUnikraftTimesync starts listening for the Unikraft diode's timesync
+// connection on the already bound HvSocket. As workload Start begins, the shim
+// can also open the Windows timesync pipe and forward records between the two.
 func (p *protectedPair) startUnikraftTimesync(setup context.Context, listener net.Listener) {
 	t := &pairTimesync{
 		pair: p, listener: listener, connected: make(chan struct{}),
@@ -179,8 +180,9 @@ func (p *protectedPair) startUnikraftTimesync(setup context.Context, listener ne
 	go t.serveUnikraft(setup)
 }
 
-// serveUnikraft acquires one diode socket and one native pipe. Once connected,
-// only the owner lifetime bounds I/O; neither endpoint is replaced on loss.
+// serveUnikraft accepts the diode's HvSocket, then waits for workload Start
+// before opening the Windows pipe. The bridge lasts for the lifetime of the
+// pair; neither endpoint is reconnected on loss.
 func (t *pairTimesync) serveUnikraft(setup context.Context) {
 	defer t.workers.Done()
 	// Closing the listener interrupts an outstanding accept on setup timeout.

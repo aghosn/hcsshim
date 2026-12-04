@@ -151,8 +151,8 @@ func ValidateProtectedSharedRegion(r hcsschema.SharedMemoryRegion) error {
 // file-capability matches before creation. Bootstrap expects lease zero; Import
 // requires the observed nonzero lease. Ordinary settings remain resource-free
 // and cannot smuggle private fields. With protected backing, sibling-root boot
-// permits only one Import region. A native appliance may only be the Bootstrap
-// backend; it still borrows a matching controller under the same checks.
+// permits only one Import region. The Unikraft diode VM uses Bootstrap mode
+// and must borrow the controller for that same region.
 // It neither closes originals nor proves that the underlying handles are valid.
 func validateProtectedSharedOptions(opts *OptionsLCOW) error {
 	controllers := make(map[string]bool)

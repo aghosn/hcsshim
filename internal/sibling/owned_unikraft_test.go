@@ -100,9 +100,9 @@ func TestOwnedUnikraftPrebootRootAndNoDiodeGCS(t *testing.T) {
 	}
 }
 
-// TestProtectedSharedOwnedUnikraftFirmwareSelection distinguishes the measured
-// full profile from the old probe. Ordinary options and missing log forwarding
-// must not silently activate the new service table.
+// TestProtectedSharedOwnedUnikraftFirmwareSelection checks that only a protected
+// pair with aegis_protected=1 in the diode boot command line gets the protected
+// services, and that those services require a workload log consumer.
 func TestProtectedSharedOwnedUnikraftFirmwareSelection(t *testing.T) {
 	const selected = " libukbus_vmbus.aegis_protected=1"
 	parameters := ownedUnikraftParameters() + " libukbus_vmbus.gcs_relay=1"
@@ -146,9 +146,8 @@ func TestProtectedSharedOwnedUnikraftFirmwareSelection(t *testing.T) {
 	}
 }
 
-// TestProtectedSharedOwnedUnikraftSelectorGrammar rejects ambiguous selection
-// at the owned package boundary. Guest normalization must neither enable an
-// apparently unmarked image nor disable an apparently marked image.
+// TestProtectedSharedOwnedUnikraftSelectorGrammar rejects boot arguments that
+// could make the shim and diode disagree about whether protected services run.
 func TestProtectedSharedOwnedUnikraftSelectorGrammar(t *testing.T) {
 	const key = "libukbus_vmbus.aegis_protected"
 	const selector = key + "=1"

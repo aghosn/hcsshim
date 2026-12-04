@@ -41,8 +41,9 @@ func unikraftTestParams() string {
 }
 
 // TestUnikraftManifestRejectsProtectedOwnerSelection checks that ordinary
-// uvmboot preflight cannot admit marked firmware on ordinary backing, while
-// leaving the equivalent unmarked appliance configuration usable.
+// uvmboot accepts diode firmware without libukbus_vmbus.aegis_protected=1
+// and rejects the same firmware configuration with that boot parameter:
+// the protected services it selects require a shim-managed protected pair.
 func TestUnikraftManifestRejectsProtectedOwnerSelection(t *testing.T) {
 	command := unikraftTestParams() + " libukbus_vmbus.gcs_relay=1 libukbus_vmbus.live_storage=1"
 	if _, err := parseUnikraftManifest(strings.NewReader(unikraftTestManifest(command + " --"))); err != nil {

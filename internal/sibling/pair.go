@@ -33,8 +33,10 @@ import (
 // RunID and CleanupReceiptPath identify the one final S3 cleanup result; early/late
 // AHV selection is already encoded in prepared boot inputs, not another shim flag.
 // The protected Linux profile acquires interactive endpoints before sealing.
-// ProtectedShared with UnikraftPackage selects the full owner only with the
-// measured aegis_protected=1 selector; unmarked firmware remains probe-only.
+// With ProtectedShared and UnikraftPackage, the shim can return a sandbox only
+// if the diode firmware's measured boot command line selects aegis_protected=1.
+// Without that parameter, the shim tests whether the workload VM can start;
+// even a successful test returns a diagnostic error, not a sandbox.
 // PageMetadataOutputPath optionally exports an existing local directory writable
 // only to the protected diode; preflight validates the filesystem destination.
 // WorkloadVmbusNoRp is an optional, default-off native workload-only request.
@@ -233,7 +235,7 @@ func validateConfigMasks(raw []byte) error {
 }
 
 // validateWorkloadVmbusNoRpConfig restricts explicit native suppression to the
-// protected mediated Linux workload, including when its backend is Unikraft.
+// protected mediated Linux workload, whether the diode VM runs Linux or Unikraft.
 func validateWorkloadVmbusNoRpConfig(config *Config) error {
 	if config.WorkloadVmbusNoRp && (config.Standalone || !config.ProtectedShared || !config.MediateGCS ||
 		!config.Interactive || config.SharedMemoryBytes != 32<<20) {
@@ -356,11 +358,11 @@ func pairOptions(base *uvm.OptionsLCOW, config *Config, group string, section *S
 	return workload, diode, nil
 }
 
-// Start creates and bootstraps a pair in-process. Workload boot and diode root
-// provider bootstrap normally overlap: the workload cannot reach GCS without
-// root0. Unmarked protected Unikraft is a staged, error-only bring-up probe.
-// Marked firmware uses the protected owner and hands off only after backing
-// admission is sealed.
+// Start creates the pair in-process. When the diode exports the workload's
+// root disk, the workload cannot start GCS until that disk is available.
+// For a protected Unikraft pair, starting the workload is not enough to return
+// a sandbox: the shim must also verify the diode's services and seal admission
+// to the shared memory. The diagnostic boot path never returns a sandbox.
 // Protected errors run the single cleanup decision; incomplete owners stay
 // retained in-process even when no sandbox task was published.
 func Start(ctx context.Context, base *uvm.OptionsLCOW, config *Config) (_ *Pair, resultErr error) {

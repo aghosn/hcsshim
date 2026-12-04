@@ -96,10 +96,12 @@ type protectedPair struct {
 // before workload Start, then checks mediation and seals before sandbox creation.
 // Only the cloned workload receives a fresh pair-owned native timesync route;
 // pipe/device acquisition overlaps boot, with no sample/convergence handoff gate.
-// The measured protected Unikraft backend arms host relays before diode boot
-// and lets both native Starts trigger the diode's late sibling offer. It joins
-// guest services and seals backing admission before handoff. Unmarked firmware
-// instead uses the console-gated Start probe, which never returns success.
+// With a Unikraft diode, aegis_protected=1 selects the services needed by a
+// container sandbox. The shim binds their host listeners before starting the
+// diode, but waits for those services only after both VMs have started: only
+// then does HCS offer the diode its VMBus connection to the workload.
+// Without the parameter, the shim uses diode console output to time a diagnostic
+// workload start and returns no sandbox.
 //
 // After owner allocation,
 // even an error returns the Pair: the caller must retain it, never ordinary-close
@@ -464,9 +466,10 @@ type protectedUnikraftSteps struct {
 
 var errProtectedUnikraftBringUpOnly = errors.New("protected Unikraft bring-up only: workload Start returned successfully; no sandbox published")
 
-// run executes receipt-before-Import for both profiles. The legacy probe
-// retains its pre-Start console wait. The full path defers all offer-dependent
-// waits until both native Starts and completes handoff only after those waits.
+// run starts the diode first so the workload can import its protected memory.
+// The diagnostic path waits for the diode console before starting the workload.
+// The sandbox path starts both VMs before waiting for services that use their
+// sibling connection.
 func (s protectedUnikraftSteps) run(ctx context.Context, record func(string, error) error) error {
 	var diagnostics error
 	full := s.handoff != nil
@@ -533,9 +536,13 @@ func (s protectedUnikraftSteps) run(ctx context.Context, record func(string, err
 	return errors.Join(err, record("handoff", err))
 }
 
-// bootstrapUnikraft uses the same native owner and boot export handshake for
-// both appliance profiles. Only measured protected firmware admits the full
-// relays and handoff; neither console nor control owns a native transition.
+// bootstrapUnikraft starts a Unikraft diode and a Linux workload. In both the
+// diagnostic and sandbox paths, the shim holds the HCS backing controller:
+// it checks the diode's installation receipt before giving the lease to the
+// workload. Separately, it queries the diode over its management socket to
+// verify that LUN 0 exports the workload's read-only boot disk. Only firmware
+// with aegis_protected=1 starts the protected relays and can yield a sandbox;
+// neither a console message nor a management reply proves memory installation.
 func (p *protectedPair) bootstrapUnikraft(ctx context.Context) (result error) {
 	diodeID, workloadID := p.diode.options.ID, p.workload.options.ID
 	// The setup deadline can request native shutdown even if the storage/GCS
@@ -567,12 +574,12 @@ func (p *protectedPair) bootstrapUnikraft(ctx context.Context) (result error) {
 			p.watchUnikraftService(p.pair.unikraftConsole, "console")
 			return nil
 		},
-		// Only the protected owner can dispatch Bootstrap with its controller.
+		// Bootstrap tells HCS to install the backing in the diode VM at Start.
 		createDiode: func(ctx context.Context) error {
 			return p.create(ctx, &p.diode, hcsschema.ProtectedSharedBackingBootstrap)
 		},
-		// Only the legacy probe joins storage here. Full firmware cannot
-		// open its management connection until both workers have started.
+		// Only the diagnostic path waits for the boot disk here. The protected
+		// diode services need both VMs started before connecting to the shim.
 		startDiode: func(ctx context.Context) error {
 			if err := p.start(ctx, &p.diode); err != nil {
 				return err
@@ -651,7 +658,7 @@ func (p *protectedPair) bootstrapUnikraft(ctx context.Context) (result error) {
 	})
 }
 
-// fullUnikraft distinguishes measured protected services from the probe.
+// fullUnikraft reports whether the diode firmware selects protected services.
 func (p *protectedPair) fullUnikraft() bool {
 	return p.unikraft != nil && p.unikraft.Protected
 }
@@ -660,9 +667,9 @@ const unikraftProviders = diodecontrol.GCSListener | diodecontrol.GCSRoot |
 	diodecontrol.LogListener | diodecontrol.LogRoot | diodecontrol.AttestReady |
 	diodecontrol.TimeRegistered | diodecontrol.TimeRoot
 
-// finishUnikraftServices joins the offer-dependent boot export handshake and
-// other readiness gates after workload Start. This borrows only guest-side VM
-// state; the native owner can terminate both VMs independently of the wait.
+// finishUnikraftServices verifies the diode's read-only boot disk export and
+// relay connections after workload Start. These guest checks do not hold the
+// backing controller lock, so the shim can stop both VMs while a check waits.
 func (p *protectedPair) finishUnikraftServices(ctx context.Context) error {
 	ready, cancel := context.WithTimeout(ctx, protectedUnikraftReadyBudget)
 	defer cancel()
@@ -852,9 +859,10 @@ func (p *protectedPair) configureGCSRelay(ctx context.Context) error {
 	return nil
 }
 
-// start retains native dispatch through receipt observation. The marked diode
-// defers guest storage explicitly; other starts join ordinary guest bootstrap
-// after releasing nativeMu.
+// start keeps nativeMu through the HCS installation receipt. When the Unikraft
+// diode selects protected services, the shim defers checking its storage
+// exports until the workload starts. Other VMs finish guest startup after the
+// receipt callback releases nativeMu.
 func (p *protectedPair) start(ctx context.Context, v *protectedVMAttempt) error {
 	start := v.vm.StartWithNativeStartCompletion
 	if v == &p.diode && p.fullUnikraft() {

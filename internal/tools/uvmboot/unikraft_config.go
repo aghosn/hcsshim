@@ -23,8 +23,8 @@ type unikraftConfig struct {
 	*sibling.UnikraftConfig
 }
 
-// parseUnikraftManifest admits only firmware usable by uvmboot's ordinary
-// appliance launcher. Marked firmware requires the protected pair owner.
+// parseUnikraftManifest rejects diode firmware that selects protected services
+// with aegis_protected=1. The direct uvmboot launcher does not set them up.
 func parseUnikraftManifest(reader io.Reader) (*unikraftConfig, error) {
 	config, err := sibling.ParseUnikraftManifest(reader)
 	if err != nil {

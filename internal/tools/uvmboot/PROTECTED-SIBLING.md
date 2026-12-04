@@ -372,19 +372,23 @@ section 9's T1-T6 handoff rather than treating source acceptance as execution.
 
 ### Containerd-owned protected Unikraft
 
-The full HCS path requires an explicitly owned protected pair, mediated
-root/GCS, inherited workload logging, workload-only no-RP and a matched
-128-MiB/one-VP appliance package whose launch manifest measures
-`libukbus_vmbus.aegis_protected=1` as a single plain token after `argv[0]`
-and before the first bare `--`. The shim rejects ambiguous boot tokens,
-including quoted or escaped selectors and separators, rather than choosing an
-owner the guest will not use. Ordinary `uvmboot` does not accept a marked
-appliance. The hardened Linux workload imports the
-diode's existing 32 MiB backing. Unmarked protected Unikraft still runs the
-console-gated bring-up probe: even successful workload Start is an error
-result with no sandbox or seals. Ordinary Unikraft keeps its original path.
+The containerd shim starts and stops two VMs as one sandbox: a Linux workload
+and a 128-MiB, one-VP Unikraft diode. A protected sandbox requires mediated
+root storage and GCS, inherited workload logging, and no direct root-partition
+VMBus for the workload. The diode firmware selects the required services with
+`libukbus_vmbus.aegis_protected=1` in its measured boot command line. The shim
+requires this parameter to appear once after `argv[0]` and before the first
+bare `--`; it rejects ambiguous quoting or escaping so that the shim and
+firmware agree on which services will start.
 
-The diode gets a permanent read-only controller-0 LUN 0, the appliance
+The direct `uvmboot` launcher rejects firmware with that parameter. Ordinary
+Unikraft launches without it are unchanged. If a caller explicitly requests
+**ProtectedShared** with firmware *without* the parameter, the shim only
+tests whether the workload can start: it waits for the diode console, attempts
+workload Start, and returns a diagnostic error even if Start succeeds. That
+test never publishes a sandbox or applies partition seals.
+
+The diode gets the workload's read-only boot disk on controller 0, LUN 0, an
 uplink and an exclusive run console. The shim binds the protected management
 port `0x50000002` before diode boot, separately from workload GCS control
 (`0x50000000`), one-way workload logs (`0x50000001`) and time (`0x50000003`).
@@ -392,19 +396,29 @@ These listeners are addressed to the diode runtime VM ID. GCS dynamic stdio
 retains its existing namespace. Ordinary and probe management stay on
 `0x50000001`, without the protected log listener.
 
-Native Bootstrap's validated installation receipt supplies the lease required
-for workload Import. The owner transfers the prebound GCS and log listeners
-before workload Start. Neither the management boot-export handshake nor any
-guest readiness observation can gate dispatch: native offers the diode's
-root VMBus sibling descriptor only after both workers Start. The workload's
-private `SIBL` descriptor does not satisfy this barrier.
+Startup has two distinct checks, in this order:
 
-After both native Starts, the owner joins the actual boot-export handshake,
-matching native Import receipt, GCS bootstrap, log setup, local and peer
-observations and separately accepted run-specific Windows time pipe. It holds
-no native ownership lock across the guest waits. No phase substitutes console
-markers for native evidence or requires time convergence. Log loss after
-setup closes logs only; time or management/control loss stops the pair.
+1. **Install the shared memory.** `Bootstrap` is the HCS backing mode that
+   installs the 32 MiB ProtectedShared region in the diode VM at Start. The
+   shim checks the HCS installation receipt and uses its lease ID to create
+   the workload VM in `Import` mode. Import maps the **same backing** into the
+   workload; it does not allocate another region. The shim transfers the GCS
+   and log listeners before workload Start and checks the workload's own HCS
+   installation receipt at Start.
+2. **Verify the boot disk and services.** Over the management socket, the shim
+   queries the diode and checks that it exports the attached read-only disk
+   as LUN 0 for the workload. The shim must not wait for this exchange before
+   starting the workload: HCS offers the diode its VMBus connection to the
+   workload only after both VMs have started. The workload's private `SIBL`
+   descriptor does not give the diode that connection.
+
+Before returning the sandbox, the shim also checks GCS and log setup, the
+diode's service status (including workload connections), and the connection
+to this run's Windows timesync pipe. It does not hold the backing controller
+lock while waiting on guest services. Console output is not an installation
+receipt, and a working time connection does not require the clocks to have
+converged. Losing logs after setup ends logging only; losing timesync or the
+management connection stops the pair.
 
 The owner configures workload networking and native live exports (layers and
 scratch), including immutable TCP port publication, then seals backing
