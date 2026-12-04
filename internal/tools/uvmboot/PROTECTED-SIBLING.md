@@ -370,6 +370,72 @@ do not enable ordinary backing or relax receipt checks to obtain a boot.
 Native build, matched deployment and hardware recovery remain pending; use
 section 9's T1-T6 handoff rather than treating source acceptance as execution.
 
+### Containerd-owned protected Unikraft
+
+The containerd shim starts and stops two VMs as one sandbox: a Linux workload
+and a 128-MiB, one-VP Unikraft diode. A protected sandbox requires mediated
+root storage and GCS, inherited workload logging, and no direct root-partition
+VMBus for the workload. The diode firmware selects the required services with
+`libukbus_vmbus.aegis_protected=1` in its measured boot command line. The shim
+requires this parameter to appear once after `argv[0]` and before the first
+bare `--`; it rejects ambiguous quoting or escaping so that the shim and
+firmware agree on which services will start.
+
+The direct `uvmboot` launcher rejects firmware with that parameter. Ordinary
+Unikraft launches without it are unchanged. If a caller explicitly requests
+**ProtectedShared** with firmware *without* the parameter, the shim only
+tests whether the workload can start: it waits for the diode console, attempts
+workload Start, and returns a diagnostic error even if Start succeeds. That
+test never publishes a sandbox or applies partition seals.
+
+The diode gets the workload's read-only boot disk on controller 0, LUN 0, an
+uplink and an exclusive run console. The shim binds the protected management
+port `0x50000002` before diode boot, separately from workload GCS control
+(`0x50000000`), one-way workload logs (`0x50000001`) and time (`0x50000003`).
+These listeners are addressed to the diode runtime VM ID. GCS dynamic stdio
+retains its existing namespace. Ordinary and probe management stay on
+`0x50000001`, without the protected log listener.
+
+Startup has two distinct checks, in this order:
+
+1. **Install the shared memory.** `Bootstrap` is the HCS backing mode that
+   installs the 32 MiB ProtectedShared region in the diode VM at Start. The
+   shim checks the HCS installation receipt and uses its lease ID to create
+   the workload VM in `Import` mode. Import maps the **same backing** into the
+   workload; it does not allocate another region. The shim transfers the GCS
+   and log listeners before workload Start and checks the workload's own HCS
+   installation receipt at Start.
+2. **Verify the boot disk and services.** Over the management socket, the shim
+   queries the diode and checks that it exports the attached read-only disk
+   as LUN 0 for the workload. The shim must not wait for this exchange before
+   starting the workload: HCS offers the diode its VMBus connection to the
+   workload only after both VMs have started. The workload's private `SIBL`
+   descriptor does not give the diode that connection.
+
+Before returning the sandbox, the shim also checks GCS and log setup, the
+diode's service status (including workload connections), and the connection
+to this run's Windows timesync pipe. It does not hold the backing controller
+lock while waiting on guest services. Console output is not an installation
+receipt, and a working time connection does not require the clocks to have
+converged. Losing logs after setup ends logging only; losing timesync or the
+management connection stops the pair.
+
+The owner configures workload networking and native live exports (layers and
+scratch), including immutable TCP port publication, then seals backing
+admission before handing off the sandbox. This is not a partition seal. The
+appliance does not accept startup partition masks, standalone boot, writable
+page metadata export or Linux-only storage direct I/O. The workload keeps its
+shell endpoint; the diode role pipe accepts only the existing host seal
+operation, not a guest shell or guest seal opcode. Post-boot callers bind
+each exact role/mask, including zero, to the live owner and verify its receipt.
+Matched runtime packaging and the Aegis workload-then-diode seal gate are
+separate from this HCS path.
+
+Keep `protected-pair.log`, `unikraft-console.log` and the cleanup receipt
+together. Native termination/reclaim does not wait for time, console or
+control housekeeping. Incomplete native cleanup retains the owner and inputs;
+ordinary drainage after a released receipt is not a second reclaim decision.
+
 ### Reduced containerd-owned Linux profile
 
 Use the newly built matched shim and launcher from this worktree pair, not
@@ -387,8 +453,8 @@ after stopping any existing pair, use a fresh state directory:
 ```
 
 `StateDirectory` or `CrictlPath` explicitly selects containerd ownership.
-Only Linux with both root/GCS mediation, 32 MiB backing and unchanged SNP/
-dm-verity/prototype policy is admitted. No owned seal pause, Unikraft,
+The Linux profile requires both root/GCS mediation, 32 MiB backing and unchanged
+SNP/dm-verity/prototype policy. No owned seal pause,
 OpenShell, tuning/CPU groups, static custom exports, direct workload root/GCS
 or page-metadata host export. Preparation requires only sibling bus, storage
 and network providers, iptables and the AHV tool, not benchmark/covert tools.

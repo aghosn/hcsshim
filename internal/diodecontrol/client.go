@@ -249,6 +249,16 @@ func (c *Client) PublishTCPPorts(ctx context.Context, ports []uint16) error {
 	return nil
 }
 
+// ProtectedStatus queries local observations on the existing management
+// session. It does not report native pipe connectivity or backing ownership.
+func (c *Client) ProtectedStatus(ctx context.Context) (uint32, error) {
+	reply, err := c.requestService(ctx, Protected, ServiceStatus, nil)
+	if err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint32(reply.Body[4:]), nil
+}
+
 func (c *Client) query(ctx context.Context) ([]Export, error) {
 	frame, err := c.request(ctx, Query, nil)
 	if err != nil {

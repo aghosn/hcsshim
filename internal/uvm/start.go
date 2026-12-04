@@ -116,7 +116,22 @@ func (uvm *UtilityVM) StartWithNativeStartCompletion(ctx context.Context, connec
 	if nativeComplete == nil {
 		return fmt.Errorf("native Start completion callback is required")
 	}
-	return uvm.startWithNativeStartCompletion(ctx, connectionTimeout, nativeComplete)
+	return uvm.startWithNativeStartCompletion(ctx, connectionTimeout, nativeComplete, false)
+}
+
+// StartProtectedApplianceWithNativeStartCompletion starts the Unikraft diode
+// with protected services. The shim checks the HCS installation receipt here,
+// but calls FinishProtectedApplianceStorage only after starting the workload:
+// the diode needs the sibling connection to report its boot disk export.
+func (uvm *UtilityVM) StartProtectedApplianceWithNativeStartCompletion(ctx context.Context, connectionTimeout time.Duration, nativeComplete func(context.Context, error) error) error {
+	opts, ok := uvm.createOpts.(*OptionsLCOW)
+	if !ok || opts.Appliance == nil || !opts.Appliance.ProtectedServices ||
+		!opts.Appliance.NativeStorageControl || uvm.applianceControlListener == nil ||
+		uvm.gcListener != nil || uvm.entropyListener != nil || uvm.outputListener != nil ||
+		uvm.startInvoked.Load() || connectionTimeout <= 0 || nativeComplete == nil {
+		return errors.New("deferred storage handshake requires an unstarted protected appliance, its management listener and a native receipt callback")
+	}
+	return uvm.startWithNativeStartCompletion(ctx, connectionTimeout, nativeComplete, true)
 }
 
 // gcsBootstrapContext bounds Start's native/GCS bootstrap without detaching it
@@ -128,10 +143,10 @@ func gcsBootstrapContext(parent context.Context, connectionTimeout time.Duration
 // start is the shared production core for Start and its per-call timeout entry.
 // Both paths retain identical entropy, output, termination and borrower joins.
 func (uvm *UtilityVM) start(ctx context.Context, connectionTimeout time.Duration) (err error) {
-	return uvm.startWithNativeStartCompletion(ctx, connectionTimeout, nil)
+	return uvm.startWithNativeStartCompletion(ctx, connectionTimeout, nil, false)
 }
 
-func (uvm *UtilityVM) startWithNativeStartCompletion(ctx context.Context, connectionTimeout time.Duration, nativeComplete func(context.Context, error) error) (err error) {
+func (uvm *UtilityVM) startWithNativeStartCompletion(ctx context.Context, connectionTimeout time.Duration, nativeComplete func(context.Context, error) error, deferApplianceStorage bool) (err error) {
 	uvm.startInvoked.Store(true)
 	// save parent context, without timeout to use in terminate
 	pCtx := ctx
@@ -229,7 +244,7 @@ func (uvm *UtilityVM) startWithNativeStartCompletion(ctx context.Context, connec
 	}
 
 	err = uvm.hcsSystem.Start(ctx)
-	if err == nil {
+	if err == nil && !deferApplianceStorage {
 		defer func() {
 			if err != nil {
 				// Use the parent so the connection budget cannot shorten the
@@ -266,6 +281,11 @@ func (uvm *UtilityVM) startWithNativeStartCompletion(ctx context.Context, connec
 	}
 
 	if opts, ok := uvm.createOpts.(*OptionsLCOW); ok && opts.Appliance != nil {
+		if deferApplianceStorage {
+			// The protected owner retains the listener and owns termination.
+			// Guest storage cannot connect until both native Starts succeed.
+			return nil
+		}
 		return uvm.startApplianceStorage(ctx, opts.Appliance)
 	}
 

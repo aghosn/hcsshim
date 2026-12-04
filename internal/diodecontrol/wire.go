@@ -12,6 +12,8 @@ import (
 
 const (
 	Port             uint32 = 0x50000001
+	ProtectedPort    uint32 = 0x50000002
+	TimesyncPort     uint32 = 0x50000003
 	Magic            uint32 = 0x314d4344
 	Version          uint16 = 1
 	HeaderSize              = 40
@@ -27,6 +29,11 @@ const (
 	Network              uint16 = 2
 	PublishTCP           uint16 = 1
 	MaxPublishedTCPPorts        = 16
+
+	Protected           uint16 = 3
+	ServiceStatus       uint16 = 1
+	ProtectedVersion    uint16 = 1
+	ProtectedStatusSize        = 8
 
 	Capabilities uint16 = 1
 	Query        uint16 = 2
@@ -49,6 +56,24 @@ const (
 	ReadOnly byte = 1
 	Retiring byte = 2
 	Boot     byte = 4
+)
+
+// Protected observations describe local service state, not the host pipe,
+// a startup phase, or any native backing, seal or reclaim transition.
+const (
+	GCSListener uint32 = 1 << iota
+	GCSRoot
+	GCSPeer
+	LogListener
+	LogRoot
+	LogPeer
+	LogLost
+	AttestReady
+	TimeRegistered
+	TimeRoot
+	TimePeer
+
+	protectedStatusMask = TimePeer<<1 - 1
 )
 
 var errInvalidFrame = errors.New("invalid diode control frame")
@@ -209,6 +234,9 @@ func validateFrame(h Header, p []byte) error {
 	if h.Service == Storage {
 		return ValidateStorage(h, p)
 	}
+	if h.Service == Protected {
+		return validateProtectedStatus(h, p)
+	}
 	if !h.valid() || h.Service != Network || h.Operation != PublishTCP || len(p) != int(h.Length)-HeaderSize {
 		return errInvalidFrame
 	}
@@ -230,6 +258,27 @@ func validateFrame(h Header, p []byte) error {
 		ports[i] = binary.LittleEndian.Uint16(p[4+2*i:])
 	}
 	if ValidatePublishedTCPPorts(ports) != nil {
+		return errInvalidFrame
+	}
+	return nil
+}
+
+// validateProtectedStatus checks the versioned status exchange on the
+// existing session. Loss of a required service closes the connection.
+func validateProtectedStatus(h Header, p []byte) error {
+	if !h.valid() || h.Service != Protected || h.Operation != ServiceStatus ||
+		len(p) != int(h.Length)-HeaderSize {
+		return errInvalidFrame
+	}
+	if h.Flags == 0 || h.Status != OK {
+		if len(p) == 0 && h.Status != Pending {
+			return nil
+		}
+		return errInvalidFrame
+	}
+	if len(p) != ProtectedStatusSize || binary.LittleEndian.Uint16(p) != ProtectedVersion ||
+		binary.LittleEndian.Uint16(p[2:]) != 0 ||
+		binary.LittleEndian.Uint32(p[4:]) & ^protectedStatusMask != 0 {
 		return errInvalidFrame
 	}
 	return nil
