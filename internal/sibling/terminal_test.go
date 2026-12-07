@@ -311,6 +311,28 @@ func TestTerminalFrameWriteBounds(t *testing.T) {
 	}
 }
 
+func TestShellSessionControlOnlyRejectsGuestShell(t *testing.T) {
+	server, client := net.Pipe()
+	defer client.Close()
+	if err := client.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- ServeShellSession(context.Background(), nil, server, ShellSessionOptions{Name: "diode"})
+	}()
+	if err := WriteTerminalFrame(client, TerminalResizeFrame, []byte{80, 0, 24, 0}); err != nil {
+		t.Fatal(err)
+	}
+	output, err := io.ReadAll(client)
+	if err != nil || !strings.Contains(string(output), "no guest shell") {
+		t.Fatalf("control-only shell rejection = %q, %v", output, err)
+	}
+	if err := terminalTestReceive(t, done); err == nil || !strings.Contains(err.Error(), "host control only") {
+		t.Fatalf("control-only endpoint accepted a guest shell: %v", err)
+	}
+}
+
 type terminalShortWriter struct{}
 
 func (terminalShortWriter) Write(b []byte) (int, error) { return len(b) - 1, nil }

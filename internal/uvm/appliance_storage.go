@@ -74,6 +74,22 @@ func verifyApplianceExports(opts *LCOWApplianceOptions, exports []diodecontrol.E
 	return nil
 }
 
+// FinishProtectedApplianceStorage accepts the diode's management connection and
+// verifies that it exports the workload's read-only boot disk. The shim calls
+// this once after both VMs have started and retains them until it returns, even
+// if setup is canceled.
+func (uvm *UtilityVM) FinishProtectedApplianceStorage(ctx context.Context) error {
+	opts, ok := uvm.createOpts.(*OptionsLCOW)
+	if !ok || opts.Appliance == nil || !opts.Appliance.ProtectedServices ||
+		!opts.Appliance.NativeStorageControl || !uvm.startInvoked.Load() {
+		return errors.New("deferred storage handshake requires a started protected appliance")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return uvm.startApplianceStorage(ctx, opts.Appliance)
+}
+
 func (uvm *UtilityVM) startApplianceStorage(ctx context.Context, opts *LCOWApplianceOptions) error {
 	if !opts.NativeStorageControl {
 		return nil

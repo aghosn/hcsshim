@@ -107,6 +107,11 @@ func ServeShellSession(parent context.Context, host cow.ProcessHost, conn net.Co
 	if err != nil || size == nil {
 		return err
 	}
+	if host == nil {
+		err := errors.New("this endpoint supports host control only; the diode has no guest shell")
+		_, writeErr := fmt.Fprintf(conn, "sibling interactive: %v.\r\n", err)
+		return errors.Join(err, writeErr)
+	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	command := NewJoinedGuestCommand(ctx, host, "sh")

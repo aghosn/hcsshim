@@ -133,6 +133,44 @@ func TestClientPublishTCPPorts(t *testing.T) {
 	}
 }
 
+// TestClientProtectedStatus queries the existing management session with the
+// S2 operation. Only a valid protected response can expose observation bits.
+func TestClientProtectedStatus(t *testing.T) {
+	const flags = GCSListener | LogPeer | LogLost | TimeRegistered | TimeRoot
+	for _, supported := range []bool{false, true} {
+		// Reply with the wire version/flags or a legacy unsupported status.
+		client := fixtureClient(t, func(request Frame) []Frame {
+			if request.Header.Service != Protected || request.Header.Operation != ServiceStatus ||
+				request.Header.Session != 77 || len(request.Body) != 0 {
+				t.Errorf("incorrect protected status request: %+v", request)
+			}
+			reply := response(request, nil, Unsupported)
+			reply.Header.Service = Protected
+			if supported {
+				reply.Header.Status = OK
+				reply.Header.Length += ProtectedStatusSize
+				reply.Body = make([]byte, ProtectedStatusSize)
+				binary.LittleEndian.PutUint16(reply.Body, ProtectedVersion)
+				binary.LittleEndian.PutUint32(reply.Body[4:], flags)
+			}
+			return []Frame{reply}
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		got, err := client.ProtectedStatus(ctx)
+		cancel()
+		if supported {
+			if err != nil || got != flags {
+				t.Fatalf("wrong protected observation: %#x, %v", got, err)
+			}
+		} else {
+			var status *StatusError
+			if got != 0 || !errors.As(err, &status) || status.Status != Unsupported {
+				t.Fatalf("legacy reply became readiness: %#x, %v", got, err)
+			}
+		}
+	}
+}
+
 var bootExport = Export{Sectors: 4096, Flags: Boot | ReadOnly}
 
 type closeErrorConn struct {
