@@ -27,6 +27,7 @@ import (
 	"github.com/Microsoft/hcsshim/internal/ot"
 	"github.com/Microsoft/hcsshim/internal/processorinfo"
 	"github.com/Microsoft/hcsshim/internal/protocol/guestrequest"
+	"github.com/Microsoft/hcsshim/internal/protocol/guestresource"
 	"github.com/Microsoft/hcsshim/internal/schemaversion"
 	"github.com/Microsoft/hcsshim/internal/security"
 	"github.com/Microsoft/hcsshim/internal/uvm/scsi"
@@ -71,9 +72,41 @@ type LCOWSharedMemoryRegion = hcsschema.SharedMemoryRegion
 // LCOWApplianceOptions describes a VMGS guest with no Linux guest services.
 // NativeStorageControl opts into live disk management without a guest agent.
 type LCOWApplianceOptions struct {
+	ProtectedServices    bool // Selects the measured appliance's fixed service set.
 	SCSI                 map[string]hcsschema.Scsi
 	NetworkAdapters      map[string]hcsschema.NetworkAdapter
 	NativeStorageControl bool
+}
+
+// managementPort keeps the appliance allowlist and pre-Start listener on
+// the same port for each firmware profile.
+func (opts *LCOWApplianceOptions) managementPort() uint32 {
+	if opts.ProtectedServices {
+		return diodecontrol.ProtectedPort
+	}
+	return diodecontrol.Port
+}
+
+// serviceTable admits only this appliance's fixed ports. Dynamic GCS stdio
+// keeps using the existing per-process binds, not wildcard table entries.
+func (opts *LCOWApplianceOptions) serviceTable() (map[string]hcsschema.HvSocketServiceConfig, error) {
+	ports := []uint32{opts.managementPort()}
+	if opts.ProtectedServices {
+		ports = append(ports, guestresource.GCSRelayControlPort, guestresource.GCSRelayLogPort, diodecontrol.TimesyncPort)
+	}
+	table := make(map[string]hcsschema.HvSocketServiceConfig, len(ports))
+	for _, port := range ports {
+		key := winio.VsockServiceID(port).String()
+		if _, exists := table[key]; exists || port >= guestresource.GCSRelayIOPortStart {
+			return nil, fmt.Errorf("appliance service %#x collides with another service or GCS stdio", port)
+		}
+		table[key] = hcsschema.HvSocketServiceConfig{
+			AllowWildcardBinds:        true,
+			BindSecurityDescriptor:    "D:P(A;;FA;;;WD)",
+			ConnectSecurityDescriptor: "D:P(A;;FA;;;SY)(A;;FA;;;BA)",
+		}
+	}
+	return table, nil
 }
 
 type ConfidentialLCOWOptions struct {
@@ -381,6 +414,20 @@ func makeLCOWVMGSBootDoc(ctx context.Context, opts *OptionsLCOW, uvm *UtilityVM,
 	if err := validateTimesyncRelayOptions(opts); err != nil {
 		return nil, err
 	}
+	var applianceServices map[string]hcsschema.HvSocketServiceConfig
+	if opts.Appliance != nil {
+		if opts.Appliance.ProtectedServices && (!opts.Appliance.NativeStorageControl ||
+			len(opts.SharedMemoryRegions) != 1 ||
+			opts.SharedMemoryRegions[0].ProtectedSharedBackingMode != hcsschema.ProtectedSharedBackingBootstrap) {
+			return nil, errors.New("protected appliance services require native storage and a Bootstrap region")
+		}
+		if opts.Appliance.NativeStorageControl {
+			applianceServices, err = opts.Appliance.serviceTable()
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	vmgsTemplatePath := filepath.Join(opts.BootFilesPath, opts.GuestStateFilePath)
 	dmVerityRootfsTemplatePath := filepath.Join(opts.BootFilesPath, opts.DmVerityRootFsVhd)
 	vmgsFileFullPath := filepath.Join(opts.BundleDirectory, opts.GuestStateFilePath)
@@ -461,11 +508,7 @@ func makeLCOWVMGSBootDoc(ctx context.Context, opts *OptionsLCOW, uvm *UtilityVM,
 		if !opts.Appliance.NativeStorageControl {
 			doc.VirtualMachine.Devices.HvSocket = nil
 		} else {
-			doc.VirtualMachine.Devices.HvSocket.HvSocketConfig.ServiceTable[winio.VsockServiceID(diodecontrol.Port).String()] = hcsschema.HvSocketServiceConfig{
-				AllowWildcardBinds:        true,
-				BindSecurityDescriptor:    "D:P(A;;FA;;;WD)",
-				ConnectSecurityDescriptor: "D:P(A;;FA;;;SY)(A;;FA;;;BA)",
-			}
+			doc.VirtualMachine.Devices.HvSocket.HvSocketConfig.ServiceTable = applianceServices
 		}
 		doc.VirtualMachine.Devices.Plan9 = nil
 		doc.VirtualMachine.Devices.NetworkAdapters = maps.Clone(opts.Appliance.NetworkAdapters)
@@ -515,6 +558,10 @@ func makeLCOWVMGSBootDoc(ctx context.Context, opts *OptionsLCOW, uvm *UtilityVM,
 		GuestStateFileType:  "FileMode",
 		ForceTransientState: true, // tell HCS that this is just the source of the images, not ongoing state
 	}
+
+	// Shared backing and sibling signaling compose with both VMGS device layouts.
+	applyLCOWSharedMemory(doc, opts.SharedMemoryRegions)
+	applyLCOWSiblingCommunication(doc, opts.SiblingCommunicationEndpoints)
 
 	return doc, nil
 }
@@ -636,9 +683,6 @@ func makeLCOWSecurityDoc(ctx context.Context, opts *OptionsLCOW, uvm *UtilityVM)
 			HclEnabled: opts.HclEnabled,
 		},
 	}
-
-	applyLCOWSharedMemory(doc, opts.SharedMemoryRegions)
-	applyLCOWSiblingCommunication(doc, opts.SiblingCommunicationEndpoints)
 
 	return doc, nil
 }
@@ -1167,6 +1211,8 @@ func CreateLCOW(ctx context.Context, opts *OptionsLCOW) (_ *UtilityVM, err error
 		return nil, err
 	}
 
+	// The native create borrows the same controller capability for either VMGS
+	// provider; the document's controller URI alone does not grant access.
 	if err = uvm.create(ctx, doc, opts.ProtectedSharedResources...); err != nil {
 		return nil, fmt.Errorf("error while creating the compute system: %w", err)
 	}
@@ -1182,7 +1228,7 @@ func CreateLCOW(ctx context.Context, opts *OptionsLCOW) (_ *UtilityVM, err error
 		}
 	}
 	if opts.Appliance != nil && opts.Appliance.NativeStorageControl {
-		uvm.applianceControlListener, err = uvm.listenVsock(diodecontrol.Port)
+		uvm.applianceControlListener, err = uvm.listenVsock(opts.Appliance.managementPort())
 		if err != nil {
 			return nil, fmt.Errorf("create native diode storage listener: %w", err)
 		}

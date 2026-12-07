@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/Microsoft/go-winio/pkg/guid"
 	"github.com/Microsoft/hcsshim/internal/protocol/guestrequest"
@@ -34,6 +35,7 @@ type UnikraftConfig struct {
 	Network     *UnikraftNetwork
 	GCSRelay    bool
 	LiveStorage bool
+	Protected   bool // Measured aegis_protected=1 selector, not host readiness.
 }
 
 // ParseUnikraftManifest reads the authored IGVM input, not runtime overrides.
@@ -69,20 +71,9 @@ func ParseUnikraftManifest(reader io.Reader) (*UnikraftConfig, error) {
 		return nil, errors.New("unikraft requires one VP and 64..4096 MiB of whole-MiB guest RAM")
 	}
 	cfg := &UnikraftConfig{MemoryMB: image.Pages / 256}
-	params := map[string]string{}
-	application := false
-	for _, field := range strings.Fields(image.Linux.CommandLine) {
-		if field == "--" {
-			application = true
-		}
-		if !strings.HasPrefix(field, "libukbus_vmbus.") {
-			continue
-		}
-		key, value, ok := strings.Cut(strings.TrimPrefix(field, "libukbus_vmbus."), "=")
-		if application || !ok || value == "" || params[key] != "" {
-			return nil, fmt.Errorf("invalid, duplicate or post-separator Unikraft parameter %q", field)
-		}
-		params[key] = value
+	params, err := unikraftBootParameters(image.Linux.CommandLine)
+	if err != nil {
+		return nil, err
 	}
 	take := func(key string) string {
 		value := params[key]
@@ -106,6 +97,7 @@ func ParseUnikraftManifest(reader io.Reader) (*UnikraftConfig, error) {
 		}
 		*selection.target = value == "1"
 	}
+	cfg.Protected = take("aegis_protected") == "1"
 	controller, luns := take("storage_controller"), take("storage_luns")
 	if controller != "" || luns != "" {
 		id, err := guid.FromString(controller)
@@ -187,5 +179,107 @@ func ParseUnikraftManifest(reader io.Reader) (*UnikraftConfig, error) {
 		cfg.GCSRelay && (!cfg.LiveStorage || cfg.Network == nil) {
 		return nil, errors.New("unikraft container services require live storage, boot exports and networking")
 	}
+	if cfg.Protected && !cfg.GCSRelay {
+		return nil, errors.New("aegis_protected=1 requires mediated GCS")
+	}
 	return cfg, nil
+}
+
+// unikraftBootParameters accepts the package's plain library argument syntax,
+// restricted to a prefix that the guest will actually parse before "--".
+// uk_boot_early_init_parse_cmdl skips argv[0] and does not apply library
+// arguments without a separator observed by its bounded argument parser.
+func unikraftBootParameters(command string) (map[string]string, error) {
+	const library = "libukbus_vmbus"
+	const prefix = library + "."
+	// Limits are from the packaged diodes' LIBUKBOOT configuration. The
+	// separator must fit with room for uk_argnparse to terminate its token.
+	if len(command) >= 4096 || strings.ContainsRune(command, 0) {
+		return nil, errors.New("invalid or oversized Unikraft command line")
+	}
+	// uk_argnparse does not split on Unicode whitespace or form feed. Reject
+	// such bytes in the boot prefix rather than let package and guest disagree.
+	fields := strings.FieldsFunc(command, func(r rune) bool {
+		// These are the guest's complete set of unescaped delimiters.
+		return strings.ContainsRune(" \r\n\t\v", r)
+	})
+	params := make(map[string]string)
+	application, inList := false, false
+	for i, field := range fields {
+		isParameter := strings.HasPrefix(field, prefix)
+		if application {
+			if isParameter {
+				return nil, fmt.Errorf("post-separator Unikraft parameter %q", field)
+			}
+			continue
+		}
+		if strings.ContainsAny(field, "'\"\\") || strings.ContainsAny(field, "\x1c\x1d\x1e\x1f") ||
+			strings.IndexFunc(field, unicode.IsSpace) >= 0 {
+			return nil, fmt.Errorf("Unikraft boot arguments must use plain tokens: %q", field)
+		}
+		if i == 0 {
+			if isParameter || field == "--" {
+				return nil, errors.New("Unikraft library parameters must follow argv[0]")
+			}
+			continue
+		}
+		if i >= 59 {
+			return nil, errors.New("Unikraft separator exceeds the guest's boot argument limit")
+		}
+		if inList {
+			// A list consumes plain tokens that would otherwise be seen by
+			// the package as separate parameters or the boot separator.
+			if isParameter || field == "--" {
+				return nil, fmt.Errorf("ambiguous Unikraft library argument inside a value list: %q", field)
+			}
+			inList = !strings.HasSuffix(field, "]")
+			continue
+		}
+		if field == "--" {
+			application = true
+			continue
+		}
+		if field == "help" {
+			return nil, errors.New("Unikraft boot arguments request guest library usage, not startup")
+		}
+		if !isParameter {
+			lib, suffix, dotted := strings.Cut(field, ".")
+			key, value, assigned := strings.Cut(suffix, "=")
+			// find_libparam matches only the supplied library length, even
+			// when it is zero, but requires the exact parameter name. Check
+			// before list handling or a guest alias could select or override
+			// a host-managed value through a bare, scalar or list argument.
+			if dotted && strings.HasPrefix(library, lib) && isManagedUnikraftBootParameter(key) {
+				return nil, fmt.Errorf("noncanonical Unikraft library prefix in %q; use %s", field, library)
+			}
+			// The guest enters list mode at '[' after a dotted parameter's
+			// '=' even when the parameter isn't recognized.
+			inList = dotted && assigned && strings.HasPrefix(value, "[") && !strings.HasSuffix(value, "]")
+			continue
+		}
+		key, value, ok := strings.Cut(strings.TrimPrefix(field, prefix), "=")
+		if !ok || value == "" || params[key] != "" || strings.HasPrefix(value, "[") {
+			return nil, fmt.Errorf("invalid or duplicate Unikraft parameter %q", field)
+		}
+		if key == "aegis_protected" && value != "1" {
+			return nil, errors.New("protected selector must be exactly aegis_protected=1 before --")
+		}
+		params[key] = value
+	}
+	if !application {
+		return nil, errors.New("Unikraft library parameters require a -- separator")
+	}
+	return params, nil
+}
+
+// isManagedUnikraftBootParameter identifies the guest parameters whose values
+// the host uses when selecting or configuring the appliance.
+func isManagedUnikraftBootParameter(key string) bool {
+	switch key {
+	case "aegis_protected", "idle", "gcs_relay", "live_storage", "storage_controller", "storage_luns",
+		"uplink_device", "uplink_address", "uplink_gateway", "provider_address", "peer_address", "provider_mac", "peer_mac":
+		return true
+	default:
+		return false
+	}
 }

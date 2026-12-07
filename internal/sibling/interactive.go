@@ -30,13 +30,17 @@ type pairShells struct {
 
 type shellGuest struct {
 	name string
-	vm   *uvm.UtilityVM
+	vm   *uvm.UtilityVM // nil is host control only, never a guest shell.
 }
 
+// pairShellGuests keeps the existing role-specific host control addresses.
+// The protected appliance exposes diode seals there, not a diode shell.
 func pairShellGuests(pair *Pair) []shellGuest {
 	guests := []shellGuest{{"workload", pair.Workload}}
 	if pair.Diode != nil && !pair.unikraft {
 		guests = append(guests, shellGuest{"diode", pair.Diode})
+	} else if pair.IsProtected() && pair.protected.fullUnikraft() {
+		guests = append(guests, shellGuest{name: "diode"})
 	}
 	return guests
 }
@@ -143,7 +147,7 @@ func servePairShellControl(ctx context.Context, vm *uvm.UtilityVM, name string, 
 		_ = ServePartitionSeal(conn, name, kind, payload, seal)
 		return
 	}
-	if kind != 1 || len(payload) != 4 {
+	if vm == nil || kind != 1 || len(payload) != 4 {
 		_, _ = fmt.Fprint(conn, "Use run.ps1 container for the containerd-managed image lifecycle.\r\n")
 		return
 	}
