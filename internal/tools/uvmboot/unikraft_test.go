@@ -4,11 +4,9 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -118,77 +116,6 @@ func TestUnikraftManifestAndStorageAssignments(t *testing.T) {
 	*plan.Disks[1].ExportLUN = 7
 	if _, _, err := cfg.storageDevices(plan); err == nil {
 		t.Fatal("accepted an export mismatch")
-	}
-}
-
-func TestUnikraftStorageBenchmarkRequiresWritableStorageOnlyFirmware(t *testing.T) {
-	directory := t.TempDir()
-	for _, name := range []string{"guest.vmgs", "sibling_bus.ko", "diode_storage_test", "fio.sh"} {
-		if err := os.WriteFile(filepath.Join(directory, name), []byte("fixture"), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	command := "console=ttyS0 libukbus_vmbus.idle=poll libukbus_vmbus.storage_controller=" +
-		guestrequest.ScsiControllerGuids[0] + " libukbus_vmbus.storage_luns=0:1:rw --"
-	writeManifest := func(command string) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(directory, "launch-manifest.json"),
-			[]byte(unikraftTestManifest(command)), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	writeManifest(command)
-	oldGCS := useGCS
-	useGCS = true
-	t.Cleanup(func() { useGCS = oldGCS })
-	c := benchmarkTestContext(t, "--security-hardware", "--shared-memory-two-uvm-proof",
-		"--shared-memory-size", "33554432", "--sibling-bus-guest-module", filepath.Join(directory, "sibling_bus.ko"),
-		"--unikraft-diode-package", directory, "--storage-benchmark-script", filepath.Join(directory, "fio.sh"),
-		"--storage-benchmark-idle", "poll")
-	for flag, value := range map[string]string{cpusArgName: "2", countArgName: "2", parallelArgName: "2"} {
-		if err := c.Parent().Set(flag, value); err != nil {
-			t.Fatal(err)
-		}
-	}
-	lun := uint8(1)
-	plan := &siblingStoragePlan{Version: 1, Disks: []siblingStorageDisk{
-		{ID: "fio-data", Role: "data", Access: "read-write", HostPath: filepath.Join(directory, "data.vhdx"), ExportLUN: &lun},
-	}}
-	cfg, err := loadUnikraftConfig(c, plan)
-	if err != nil || cfg.Network != nil || cfg.Idle != "poll" {
-		t.Fatalf("storage-only benchmark rejected: cfg=%+v err=%v", cfg, err)
-	}
-	for _, invalid := range []string{
-		strings.Replace(command, "idle=poll", "idle=halt", 1),
-		strings.Replace(command, "0:1:rw", "0:0:ro", 1),
-	} {
-		writeManifest(invalid)
-		if _, err := loadUnikraftConfig(c, plan); err == nil {
-			t.Fatalf("accepted incompatible storage firmware: %s", invalid)
-		}
-	}
-	writeManifest(strings.Replace(command, "idle=poll", "idle=halt", 1))
-	if err := c.Set(storageBenchmarkDiodeIdleArgName, "halt"); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err = loadUnikraftConfig(c, plan)
-	if err != nil || cfg.Idle != "halt" || c.String(storageBenchmarkIdleArgName) != "poll" {
-		t.Fatalf("independent Unikraft halt/workload poll rejected: cfg=%+v err=%v", cfg, err)
-	}
-	if err := c.Set(storageBenchmarkDiodeIdleArgName, "poll"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := loadUnikraftConfig(c, plan); err == nil {
-		t.Fatal("accepted Unikraft halt firmware with a poll diode expectation")
-	}
-	for _, args := range [][]string{
-		{"--storage-benchmark-diode-idle", "halt"},
-		{"--storage-benchmark-script", "fixture", "--storage-benchmark-diode-idle", "invalid"},
-		{"--storage-benchmark-script", "fixture", "--storage-benchmark-diode-idle", "halt"},
-	} {
-		if err := validateStorageBenchmark(benchmarkTestContext(t, args...), nil, nil); err == nil {
-			t.Fatalf("unsupported storage diode override accepted: %v", args)
-		}
 	}
 }
 
@@ -389,7 +316,7 @@ func TestUnikraftRootOnlyPairUsesStaticManifestAndSharedWorkload(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	c := benchmarkTestContext(t, "--"+unikraftPackageArgName, directory, "--"+securityHardwareFlag,
+	c := lcowTestContext(t, "--"+unikraftPackageArgName, directory, "--"+securityHardwareFlag,
 		"--"+sharedMemoryTwoUVMArgName, "--"+sharedMemorySizeArgName, "33554432",
 		"--"+siblingBusGuestModuleArgName, modulePath, "--"+siblingInteractiveArgName,
 		"--"+siblingStorageRootArgName, "--"+siblingStorageBackendsArgName, filepath.Join(directory, "storage.json"))
@@ -398,11 +325,11 @@ func TestUnikraftRootOnlyPairUsesStaticManifestAndSharedWorkload(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	plan, err := loadSiblingStoragePlan(c)
+	plan, err := loadSiblingStoragePlan(testLaunchOptions(t, c))
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := loadUnikraftConfig(c, plan)
+	cfg, err := loadUnikraftConfig(testLaunchOptions(t, c), plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -426,40 +353,8 @@ func TestUnikraftRootOnlyPairUsesStaticManifestAndSharedWorkload(t *testing.T) {
 	}
 	plan.Disks[0].ExportLUN = new(uint8)
 	*plan.Disks[0].ExportLUN = 1
-	if _, err := loadUnikraftConfig(c, plan); err == nil {
+	if _, err := loadUnikraftConfig(testLaunchOptions(t, c), plan); err == nil {
 		t.Fatal("accepted a backend plan that does not match the pre-boot manifest")
-	}
-}
-
-func TestUnikraftWorkloadRejectsContainerControlFrames(t *testing.T) {
-	for _, frame := range []byte{frameHello, frameImageHello} {
-		t.Run(string(rune('0'+frame)), func(t *testing.T) {
-			server, client := net.Pipe()
-			defer client.Close()
-			if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-				t.Fatal(err)
-			}
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				siblingShell(context.Background(), nil, "workload", server, false)
-			}()
-			if err := writeFrame(client, frame, nil); err != nil {
-				t.Fatal(err)
-			}
-			kind, data, err := readFrame(client)
-			if err != nil || kind != frame {
-				t.Fatalf("invalid rejection frame: %d %v", kind, err)
-			}
-			var result siblingHelloResult
-			if err := json.Unmarshal(data, &result); err != nil {
-				t.Fatal(err)
-			}
-			if result.ExitCode != -1 || !strings.Contains(result.Error, "Unikraft supports workload attach and stop only") {
-				t.Fatalf("container fallback was not rejected: %+v", result)
-			}
-			<-done
-		})
 	}
 }
 
@@ -479,7 +374,6 @@ func TestUnikraftPairPreflight(t *testing.T) {
 		"launch-manifest.json": unikraftTestManifest(strings.Join(network, " ") + " libukbus_vmbus.idle=poll --"),
 		"guest.vmgs":           "fixture",
 		"sibling_bus.ko":       "fixture",
-		"bench.sh":             "exit 0\n",
 	} {
 		if err := os.WriteFile(filepath.Join(directory, name), []byte(contents), 0600); err != nil {
 			t.Fatal(err)
@@ -500,7 +394,7 @@ func TestUnikraftPairPreflight(t *testing.T) {
 		{cpus: "1"},
 		{cpus: "4"},
 	} {
-		context := benchmarkTestContext(t, append(append([]string{}, args...), test.extra...)...)
+		context := lcowTestContext(t, append(append([]string{}, args...), test.extra...)...)
 		if err := context.GlobalSet(cpusArgName, test.cpus); err != nil {
 			t.Fatal(err)
 		}
@@ -510,57 +404,22 @@ func TestUnikraftPairPreflight(t *testing.T) {
 		if err := context.GlobalSet(parallelArgName, "2"); err != nil {
 			t.Fatal(err)
 		}
-		_, err := loadUnikraftConfig(context, nil)
+		options, err := launchOptionsFromCLI(context)
+		if err == nil {
+			_, err = loadUnikraftConfig(options, nil)
+		}
 		if (err != nil) != (test.error != "") ||
 			(err != nil && !strings.Contains(err.Error(), test.error)) {
 			t.Fatalf("preflight error = %v, cpus = %s, extra = %v", err, test.cpus, test.extra)
 		}
 	}
-	benchmarkArgs := append(append([]string{}, args[:len(args)-2]...),
-		"--network-benchmark-script", filepath.Join(directory, "bench.sh"),
-		"--network-benchmark-server", "192.0.2.10")
-	c := benchmarkTestContext(t, benchmarkArgs...)
+	c := lcowTestContext(t, args[:len(args)-2]...)
 	for name, value := range map[string]string{cpusArgName: "2", countArgName: "2", parallelArgName: "2"} {
 		if err := c.GlobalSet(name, value); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := loadUnikraftConfig(c, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := validateNetworkBenchmark(c, [][]uint32{{8, 24}, {9, 25}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Set(networkBenchmarkIdleArgName, "halt"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := loadUnikraftConfig(c, nil); err == nil || !strings.Contains(err.Error(), "does not match benchmark") {
-		t.Fatalf("mismatched benchmark firmware was accepted: %v", err)
-	}
-	if err := c.Set(networkBenchmarkIdleArgName, "poll"); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Set(networkBenchmarkDiodeIdleArgName, "halt"); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(directory, "launch-manifest.json"),
-		[]byte(unikraftTestManifest(strings.Join(network, " ")+" libukbus_vmbus.idle=halt --")), 0600); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := loadUnikraftConfig(c, nil)
-	if err != nil || cfg.Idle != "halt" {
-		t.Fatalf("mixed Unikraft network idle rejected: cfg=%+v err=%v", cfg, err)
-	}
-	if err := validateNetworkBenchmark(c, [][]uint32{{8, 24}, {8, 24}}); err != nil {
-		t.Fatal(err)
-	}
-	if networkBenchmarkGuestStateFile(c, "uvmboot-1") != "kernel.vmgs" {
-		t.Fatal("Unikraft pair selected the Linux-only network firmware path instead of retaining root mediation")
-	}
-	if err := c.Set(networkBenchmarkDiodeIdleArgName, "poll"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := loadUnikraftConfig(c, nil); err == nil {
-		t.Fatal("accepted network Unikraft firmware inconsistent with diode idle expectation")
+	if _, err := loadUnikraftConfig(testLaunchOptions(t, c), nil); err == nil || !strings.Contains(err.Error(), "explicit workload") {
+		t.Fatalf("accepted a pair without interactive or explicit exec: %v", err)
 	}
 }

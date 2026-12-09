@@ -17,16 +17,15 @@ import (
 	"github.com/Microsoft/hcsshim/internal/security"
 	"github.com/Microsoft/hcsshim/internal/sibling"
 	"github.com/Microsoft/hcsshim/internal/uvm"
-	"github.com/urfave/cli"
 )
 
-func runUnikraftProvider(ctx context.Context, c *cli.Context, cfg *unikraftConfig,
+func runUnikraftProvider(ctx context.Context, c *launchOptions, cfg *unikraftConfig,
 	plan *siblingStoragePlan, group, cpuGroup string, section *sharedMemorySection,
 	gcsRelay *siblingGCSRelay) (resultErr error) {
-	if err := validateUnikraftResources(c, cfg.MemoryMB); err != nil {
+	if err := validateLaunchUnikraftResources(c, cfg.MemoryMB); err != nil {
 		return err
 	}
-	directory, err := filepath.Abs(c.String(unikraftPackageArgName))
+	directory, err := filepath.Abs(c.UnikraftPackage)
 	if err != nil {
 		return err
 	}
@@ -49,7 +48,7 @@ func runUnikraftProvider(ctx context.Context, c *cli.Context, cfg *unikraftConfi
 	options.AllowOvercommit, options.EnableDeferredCommit = false, false
 	hcl := false
 	options.HclEnabled, options.SecurityPolicyEnabled = &hcl, true
-	options.SecurityPolicy = c.String(securityPolicyArgName)
+	options.SecurityPolicy = c.SecurityPolicy
 	options.CPUGroupID = cpuGroup
 	options.ConsolePipe = `\\.\pipe\uvmboot-unikraft-` + filepath.Base(bundle)
 	scsi, reports, err := cfg.storageDevices(plan)
@@ -144,19 +143,6 @@ func runUnikraftProvider(ctx context.Context, c *cli.Context, cfg *unikraftConfi
 	if err := vm.Start(ctx); err != nil {
 		return err
 	}
-	if c.String(networkBenchmarkScriptArgName) != "" {
-		if vm.ProcessorCount() != 1 {
-			return fmt.Errorf("Unikraft network benchmark expected one VP, HCS assigned %d", vm.ProcessorCount())
-		}
-		sampleCPU, err := networkBenchmarkCPUEnabled(c)
-		if err != nil {
-			return err
-		}
-		if sampleCPU {
-			stopSampling := sampleNetworkBenchmarkCPU(context.Background(), vm)
-			defer func() { resultErr = errors.Join(resultErr, stopSampling()) }()
-		}
-	}
 	for _, report := range reports {
 		data, err := json.Marshal(report)
 		if err != nil {
@@ -180,9 +166,6 @@ func runUnikraftProvider(ctx context.Context, c *cli.Context, cfg *unikraftConfi
 			return fmt.Errorf("write Unikraft boot timing: %w", err)
 		}
 		fmt.Println("Unikraft diode: direct SNP/provider startup observed; dataplane tests run in the workload")
-		if c.String(networkBenchmarkScriptArgName) != "" {
-			fmt.Printf("network_benchmark: preflight role=diode implementation=unikraft snp=boot-evidence attestation=not-collected vcpus=1 scheduler=cooperative idle=not-linux worker_idle=%s\n", cfg.Idle)
-		}
 	case <-ctx.Done():
 		return fmt.Errorf("unikraft stopped before SNP/provider startup was observed: %w", ctx.Err())
 	case <-timer.C:

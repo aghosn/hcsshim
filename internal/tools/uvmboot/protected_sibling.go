@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/Microsoft/go-winio/pkg/guid"
-	"github.com/urfave/cli"
 
 	"github.com/Microsoft/hcsshim/internal/cmd"
 	hcsschema "github.com/Microsoft/hcsshim/internal/hcs/schema2"
@@ -72,24 +71,25 @@ type protectedSiblingService struct {
 // serializes cancellation with seal-attempt commitment, not native execution.
 // cleanup has its own independent budget and joins shell/command borrowers.
 type protectedSiblingPair struct {
-	profile      protectedSiblingProfile
-	memory       *sibling.ProtectedBacking
-	workers      []*protectedSiblingVM
-	cpuGroups    *cpuGroupAssignments
-	uplinkClose  func() error
-	ctx          context.Context
-	cancel       context.CancelCauseFunc
-	watchCtx     context.Context
-	stopWatch    context.CancelFunc
-	watchers     sync.WaitGroup
-	services     []*protectedSiblingService
-	shells       *protectedSiblingShellServer
-	parent       context.Context
-	forwardMu    sync.Mutex
-	nativeMu     sync.Mutex // Runtime controls exclude native cleanup, not guest drainage.
-	controlReady bool       // Published under forwardMu after all selected startup seals.
-	run          string
-	seals        [2]protectedPartitionSeal
+	profile        protectedSiblingProfile
+	memory         *sibling.ProtectedBacking
+	workers        []*protectedSiblingVM
+	cpuGroups      *cpuGroupAssignments
+	uplinkClose    func() error
+	ctx            context.Context
+	cancel         context.CancelCauseFunc
+	watchCtx       context.Context
+	stopWatch      context.CancelFunc
+	watchers       sync.WaitGroup
+	services       []*protectedSiblingService
+	shells         *sibling.ShellServer
+	controlSession *sibling.ControlSession
+	parent         context.Context
+	forwardMu      sync.Mutex
+	nativeMu       sync.Mutex // Runtime controls exclude native cleanup, not guest drainage.
+	controlReady   bool       // Published under forwardMu after all selected startup seals.
+	run            string
+	seals          [2]protectedPartitionSeal
 	// stop cancels forward work only; mediated dependencies drain separately.
 	mediated *protectedSiblingDependencies
 }
@@ -131,22 +131,21 @@ type protectedPartitionSeal struct {
 	err        error
 }
 
-// validateProtectedPartitionCLI rejects protected-only flags on ordinary runs
-// and invalid pause combinations before any resource acquisition. cli.Uint64Flag
-// parsing owns malformed/overflow rejection; IsSet independently owns selection,
-// so explicit zero and all future bits remain intact. Marker preflight uses
+// validateProtectedPartitionCLI validates typed selections before acquisition.
+// Both input parsers reject malformed/overflow masks and independently preserve
+// presence, so explicit zero and all future bits remain intact. Marker preflight uses
 // Lstat, including dangling links, but does not claim either path yet.
-func validateProtectedPartitionCLI(c *cli.Context) error {
-	selected := c.IsSet(diodePartitionSealMaskArgName) || c.IsSet(workloadPartitionSealMaskArgName)
-	pause := c.IsSet(partitionSealPausePrefixArgName)
-	if !c.Bool(protectedSharedMemoryArgName) && (selected || pause) {
+func validateProtectedPartitionCLI(c *launchOptions) error {
+	selected := c.isSet(diodePartitionSealMaskArgName) || c.isSet(workloadPartitionSealMaskArgName)
+	pause := c.isSet(partitionSealPausePrefixArgName)
+	if !c.ProtectedSharedMemory && (selected || pause) {
 		return errors.New("partition seal masks/pause require --protected-shared-memory")
 	}
 	if pause {
-		if !selected || c.String(partitionSealPausePrefixArgName) == "" {
+		if !selected || c.PartitionSealPausePrefix == "" {
 			return errors.New("--partition-seal-pause-prefix requires a nonempty prefix and at least one selected partition mask")
 		}
-		return preflightProtectedSiblingPause(c.String(partitionSealPausePrefixArgName))
+		return preflightProtectedSiblingPause(c.PartitionSealPausePrefix)
 	}
 	return nil
 }
@@ -269,49 +268,43 @@ var protectedSiblingRetained struct {
 // runProtectedSibling without acquiring native resources. Root mediation and
 // relay are a single opt-in profile, selected by values rather than presence;
 // legacy geometry and exact optional partition-mask selection stay unchanged.
-func classifyProtectedSiblingProfile(c *cli.Context) (protectedSiblingProfile, error) {
+func classifyProtectedSiblingProfile(c *launchOptions) (protectedSiblingProfile, error) {
 	profile := protectedSiblingDirectRoot
-	if !c.Bool(protectedSharedMemoryArgName) {
+	if !c.ProtectedSharedMemory {
 		return profile, errors.New("protected profile requires --protected-shared-memory")
 	}
-	root, relay := c.Bool(siblingStorageRootArgName), c.Bool(siblingGCSRelayArgName)
+	root, relay := c.SiblingStorageRoot, c.SiblingGCSRelay
 	if root != relay {
 		return profile, errors.New("protected root mediation and GCS relay must be selected together")
 	}
 	if root {
 		profile = protectedSiblingMediatedRoot
 	}
-	if !useGCS || c.GlobalInt(countArgName) != 2 || c.GlobalInt(parallelArgName) != 2 ||
-		!c.Bool(securityHardwareFlag) || !c.Bool(siblingInteractiveArgName) ||
-		!c.Bool(siblingDiodeUplinkArgName) || c.String(siblingBusGuestModuleArgName) == "" ||
-		strings.ToLower(c.String(rootFSTypeArgName)) != "none" {
+	if !c.GCS || c.Count != 2 || c.Parallel != 2 ||
+		!c.SecurityHardware || !c.SiblingInteractive ||
+		!c.SiblingDiodeUplink || c.SiblingBusGuestModule == "" ||
+		strings.ToLower(c.RootFSType) != "none" {
 		return profile, errors.New("protected shared memory requires --gcs --count 2 --parallel 2, --security-hardware, --root-fs-type none, --sibling-interactive, --sibling-diode-uplink and --sibling-bus-guest-module")
 	}
 	for _, name := range []string{
 		sharedMemoryGuestModuleArgName, sharedMemoryTwoUVMArgName, sharedMemoryMappingOnlyArgName, sharedMemoryGuestInventoryArgName,
 		sharedMemoryObserveArgName, sharedMemoryNameArgName,
 		validateStorageBackendsArgName, unikraftPackageArgName,
-		siblingOpenShellBundleArgName, baselineNICArgName, baselinePairArgName, baselineVsockArgName,
-		networkBenchmarkScriptArgName, networkBenchmarkServerArgName, networkBenchmarkPortArgName,
-		networkBenchmarkTimeoutArgName, networkBenchmarkNoSMTArgName, networkBenchmarkSMTOffPlacementArgName, networkBenchmarkIdleArgName, networkBenchmarkDiodeIdleArgName,
-		storageBenchmarkScriptArgName, storageBenchmarkDiskArgName, storageBenchmarkOutputArgName,
-		storageBenchmarkTimeoutArgName, storageBenchmarkIOArgName, storageBenchmarkSyncIOArgName,
-		storageBenchmarkSizeArgName, storageBenchmarkSmokeArgName, storageBenchmarkStatsArgName,
-		storageBenchmarkLatencyArgName, storageBenchmarkThroughputArgName, storageBenchmarkIdleArgName,
+		siblingVsockOnlyArgName, baselineNICArgName, baselinePairArgName,
 		execCommandLineArgName, execFileArgName, scsiMountsArgName, vpmemMountsArgName,
 		shareFilesArgName, noVerityBoot, siblingTestsArgName, benchSecondsArgName,
 	} {
-		if c.IsSet(name) {
+		if c.isSet(name) {
 			return profile, fmt.Errorf("--%s is incompatible with --%s", name, protectedSharedMemoryArgName)
 		}
 	}
-	if profile == protectedSiblingDirectRoot && c.IsSet(siblingStorageBackendsArgName) {
+	if profile == protectedSiblingDirectRoot && c.isSet(siblingStorageBackendsArgName) {
 		return profile, errors.New("protected direct-root mode does not support storage exports")
 	}
-	if profile == protectedSiblingMediatedRoot && c.String(siblingStorageBackendsArgName) == "" {
+	if profile == protectedSiblingMediatedRoot && c.SiblingStorageBackends == "" {
 		return profile, errors.New("protected mediated root requires a storage backend plan")
 	}
-	size := c.Uint64(sharedMemorySizeArgName)
+	size := c.SharedMemorySize
 	if err := sibling.ValidateProtectedBackingSize(size); err != nil {
 		return profile, fmt.Errorf("protected --shared-memory-size must be page-aligned transport bytes in %d..%d", sibling.ProtectedBackingMinBytes, sibling.ProtectedBackingMaxBytes)
 	}
@@ -324,14 +317,14 @@ func classifyProtectedSiblingProfile(c *cli.Context) (protectedSiblingProfile, e
 // preflightProtectedSiblingProfile checks file inputs for runProtectedSibling
 // without allocating backing, boot copies or VMs.
 // File checks establish input shape, not image authenticity or native authority.
-func preflightProtectedSiblingProfile(c *cli.Context) (protectedSiblingProfile, error) {
+func preflightProtectedSiblingProfile(c *launchOptions) (protectedSiblingProfile, error) {
 	profile, err := classifyProtectedSiblingProfile(c)
 	if err != nil {
 		return profile, err
 	}
 	// Missing artifacts are input errors, not a reason to allocate protected
 	// backing and discover the mismatch after root access has been revoked.
-	module := c.String(siblingBusGuestModuleArgName)
+	module := c.SiblingBusGuestModule
 	paths := []string{
 		module, filepath.Join(filepath.Dir(module), siblingNetModuleName(diodeRole)),
 		filepath.Join(filepath.Dir(module), "diode_tcpbulk"),
@@ -383,7 +376,7 @@ func preflightProtectedSiblingProfile(c *cli.Context) (protectedSiblingProfile, 
 
 // validateProtectedSiblingCLI preflights both runProtectedSibling profiles before
 // any resource acquisition, including the concrete controller ABI.
-func validateProtectedSiblingCLI(c *cli.Context) error {
+func validateProtectedSiblingCLI(c *launchOptions) error {
 	if _, err := preflightProtectedSiblingProfile(c); err != nil {
 		return err
 	}
@@ -407,7 +400,7 @@ func validateProtectedSiblingCLI(c *cli.Context) error {
 // release follow. Errors/uncertainty retain owners, never ordinary fallbacks.
 // Independent optional masks/pause keep their existing exact semantics.
 // Compilation and lab execution are separate manual prerequisites.
-func runProtectedSibling(c *cli.Context) (resultErr error) {
+func runProtectedSibling(c *launchOptions) (resultErr error) {
 	if err := validateProtectedPartitionCLI(c); err != nil {
 		return err
 	}
@@ -425,9 +418,6 @@ func runProtectedSibling(c *cli.Context) (resultErr error) {
 			return err
 		}
 	}
-	// Populate cli v1's lazy maps before guest/shell goroutines read settings.
-	_ = c.IsSet("help")
-	_ = c.GlobalIsSet("help")
 	parent, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stopSignals()
 	ctx, cancel := context.WithCancelCause(context.Background())
@@ -438,9 +428,15 @@ func runProtectedSibling(c *cli.Context) (resultErr error) {
 		stopWatch()
 		return err
 	}
+	controlSession, err := newSiblingControlSession(c)
+	if err != nil {
+		cancel(nil)
+		stopWatch()
+		return err
+	}
 	p := &protectedSiblingPair{
 		ctx: ctx, cancel: cancel, parent: parent, watchCtx: watchCtx, stopWatch: stopWatch,
-		run: group.String(), profile: profile,
+		run: group.String(), profile: profile, controlSession: controlSession,
 	}
 	for i, name := range []string{diodePartitionSealMaskArgName, workloadPartitionSealMaskArgName} {
 		role := diodeRole
@@ -448,8 +444,8 @@ func runProtectedSibling(c *cli.Context) (resultErr error) {
 			role = workloadRole
 		}
 		p.seals[i] = protectedPartitionSeal{
-			role: role, vmID: fmt.Sprintf("uvmboot-%d", i), selected: c.IsSet(name),
-			mask: c.Uint64(name), state: "omitted",
+			role: role, vmID: fmt.Sprintf("uvmboot-%d", i), selected: c.isSet(name),
+			mask: []uint64{c.DiodePartitionSealMask, c.WorkloadPartitionSealMask}[i], state: "omitted",
 		}
 		if p.seals[i].selected {
 			p.seals[i].state = "pending"
@@ -476,7 +472,7 @@ func runProtectedSibling(c *cli.Context) (resultErr error) {
 		// a seal failure. Never suppress a native error or another cause.
 		if resultErr == context.Canceled && p.shells != nil && context.Cause(ctx) == context.Canceled {
 			select {
-			case <-p.shells.stopped:
+			case <-p.shells.Stopped():
 				resultErr = nil
 			default:
 			}
@@ -498,12 +494,12 @@ func runProtectedSibling(c *cli.Context) (resultErr error) {
 				p.run, p.seals[0].state, p.seals[1].state))
 		}
 	}()
-	lps, err := parseCPUGroupLPs(c.String(cpuGroupLPsArgName))
+	lps, err := parseCPUGroupLPs(c.CPUGroupLPs)
 	if err != nil {
 		return err
 	}
-	priorities, err := parseCPUGroupPriorities(c.String(cpuGroupPrioritiesArgName))
-	if err != nil || (c.IsSet(cpuGroupPrioritiesArgName) && len(priorities) == 0) {
+	priorities, err := parseCPUGroupPriorities(c.CPUGroupPriorities)
+	if err != nil || (c.isSet(cpuGroupPrioritiesArgName) && len(priorities) == 0) {
 		return errors.Join(err, errors.New("invalid protected CPU group priorities"))
 	}
 	// Reuse existing options/copy machinery, but allocate no boot directories
@@ -556,7 +552,7 @@ func runProtectedSibling(c *cli.Context) (resultErr error) {
 		}
 		v.bundleOwned = true
 	}
-	p.memory, err = sibling.NewProtectedBacking("uvmboot-protected-"+group.String(), c.Uint64(sharedMemorySizeArgName))
+	p.memory, err = sibling.NewProtectedBacking("uvmboot-protected-"+group.String(), c.SharedMemorySize)
 	if err != nil {
 		return err
 	}
@@ -619,7 +615,7 @@ func runProtectedSibling(c *cli.Context) (resultErr error) {
 	networkCtx, cancelNetwork := context.WithCancel(setupCtx)
 	results := make(chan error, 2)
 	for i, v := range p.workers {
-		go protectedSiblingNetwork(networkCtx, c.String(siblingBusGuestModuleArgName),
+		go protectedSiblingNetwork(networkCtx, c.SiblingBusGuestModule,
 			v, configs[i], uplink, results)
 	}
 	var networkErr error
@@ -663,7 +659,7 @@ func runProtectedSibling(c *cli.Context) (resultErr error) {
 	// Acquire all listeners before publishing readiness or closing admission.
 	// A competing pipe owner fails before these irreversible controls. Stop
 	// and accept errors immediately cancel setup/pause through the same gate.
-	p.shells, err = newProtectedSiblingShellServer(p.ctx, p.workers, p.stop, p.sealPartition)
+	p.shells, err = newProtectedSiblingShellServer(p.ctx, controlSession, p.workers, p.stop, p.sealPartition)
 	if err != nil {
 		return err
 	}
@@ -673,7 +669,7 @@ func runProtectedSibling(c *cli.Context) (resultErr error) {
 		return err
 	}
 	stopSetup()
-	if prefix := c.String(partitionSealPausePrefixArgName); prefix != "" {
+	if prefix := c.PartitionSealPausePrefix; prefix != "" {
 		if err := p.pausePartitionSeals(prefix); err != nil {
 			return err
 		}
@@ -774,7 +770,7 @@ func (p *protectedSiblingPair) startCreated(ctx context.Context, v *protectedSib
 
 // bootstrapMediated binds the small ordering helper to concrete native operations
 // for runProtectedSibling. No callback substitutes for native receipt validation.
-func (p *protectedSiblingPair) bootstrapMediated(ctx context.Context, c *cli.Context, plan *siblingStoragePlan) error {
+func (p *protectedSiblingPair) bootstrapMediated(ctx context.Context, c *launchOptions, plan *siblingStoragePlan) error {
 	diode, workload := p.workers[0], p.workers[1]
 	return protectedSiblingBootstrap(ctx, protectedSiblingBootstrapOps{
 		// bootstrap establishes the actual lease before any Import creation.
@@ -820,7 +816,7 @@ func protectedSiblingOwnedRoot(workload *protectedSiblingVM, plan *siblingStorag
 // SCSI helper. An attach error can hide partial native progress: the sentinel
 // has no release authority, so cleanup retains both VM/bundle owners. Successful
 // mounts keep their real Release callback even if later command/share setup fails.
-func (p *protectedSiblingPair) prepareMediatedRoot(ctx context.Context, c *cli.Context, plan *siblingStoragePlan) error {
+func (p *protectedSiblingPair) prepareMediatedRoot(ctx context.Context, c *launchOptions, plan *siblingStoragePlan) error {
 	diode, workload := p.workers[0], p.workers[1]
 	owned, err := protectedSiblingOwnedRoot(workload, plan)
 	if err != nil {
@@ -847,7 +843,7 @@ func (p *protectedSiblingPair) prepareMediatedRoot(ctx context.Context, c *cli.C
 		ControllerID: guestrequest.ScsiControllerGuids[root.controller],
 		Controller:   root.controller, LUN: root.lun, ExportLUN: 0, State: "attached-only",
 	}
-	module := c.String(siblingBusGuestModuleArgName)
+	module := c.SiblingBusGuestModule
 	storage := filepath.Join(filepath.Dir(module), "diode_storvsp.ko")
 	if err := diode.vm.Share(ctx, storage, "/run/diode-storage-module", true); err != nil {
 		return err
@@ -922,8 +918,8 @@ func protectedSiblingGuest(ctx context.Context, v *protectedSiblingVM, command s
 // collector is delivered only to the diode; staging itself never collects.
 // The workload boot client is already in its verified root, not delivered here.
 // Shares stay VM-owned; no independent boot stack or guest harness is created.
-func stageProtectedSiblingTools(ctx context.Context, c *cli.Context, v *protectedSiblingVM) error {
-	module := c.String(siblingBusGuestModuleArgName)
+func stageProtectedSiblingTools(ctx context.Context, c *launchOptions, v *protectedSiblingVM) error {
+	module := c.SiblingBusGuestModule
 	if err := v.vm.Share(ctx, module, "/run/sibling-bus-module", true); err != nil {
 		return err
 	}
@@ -1130,7 +1126,7 @@ func (p *protectedSiblingPair) interactive() error {
 	if p.shells == nil {
 		return errors.New("protected interactive listeners were not acquired")
 	}
-	err := p.shells.wait()
+	err := p.shells.Wait()
 	p.stop(nil)
 	return err
 }
@@ -1161,7 +1157,7 @@ func (p *protectedSiblingPair) cleanup() error {
 	// their borrowed VM. Failed drainage retains every owner; termination
 	// below remains a best-effort way to end execution, never release proof.
 	if p.profile == protectedSiblingDirectRoot && p.shells != nil {
-		if err := p.shells.close(ctx); err != nil {
+		if err := p.shells.CloseAndWait(ctx); err != nil {
 			result = errors.Join(result, err)
 			safe = false
 		}
@@ -1178,7 +1174,7 @@ func (p *protectedSiblingPair) cleanup() error {
 			joinForward: func(ctx context.Context) error {
 				var err error
 				if p.shells != nil {
-					err = p.shells.close(ctx)
+					err = p.shells.CloseAndWait(ctx)
 				}
 				return errors.Join(err, p.joinServices(ctx))
 			},
@@ -1295,6 +1291,9 @@ func (p *protectedSiblingPair) cleanup() error {
 		}
 		if p.cpuGroups != nil {
 			releaseErr = errors.Join(releaseErr, p.cpuGroups.close(ctx))
+		}
+		if p.controlSession != nil && releaseErr == nil {
+			releaseErr = p.controlSession.Close()
 		}
 		result = errors.Join(result, releaseErr)
 		if releaseErr != nil {

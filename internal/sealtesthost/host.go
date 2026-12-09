@@ -1,6 +1,6 @@
 //go:build windows
 
-package main
+package sealtesthost
 
 import (
 	"encoding/hex"
@@ -20,7 +20,7 @@ const (
 	nativeSource = "9079ddd2cce7476ad9aa538a4525fe9116e7eaa2"
 )
 
-const help = `sealtest-host: Windows AMD64 lab diagnostic (elevated; matching hvtest required)
+const help = `uvmboot diagnostic sealtest: Windows AMD64 lab diagnostic (elevated; matching hvtest required)
   inventory [--session FILE [--case CASE ... --phase before|after]]
   check-port-pool --partition-id ID
   fund-port-pool --session NEW_FILE --partition-id ID --driver-instance HEX
@@ -620,7 +620,7 @@ func cleanup(d device, j *journal, p *prepared, i int) error {
 
 // inventory never allocates backing or dispatches a resource admission call.
 // Selected mapping records are queried even when the journal has tainted intent.
-func inventory(d device, j *journal, o options, i int) error {
+func inventory(d device, j *journal, o options, i int, stdout io.Writer) error {
 	caps, wire, err := d.backing(opCapabilities, 0, binding{})
 	if err != nil {
 		return err
@@ -646,11 +646,11 @@ func inventory(d device, j *journal, o options, i int) error {
 			}
 		}
 	}
-	return errors.Join(err, json.NewEncoder(os.Stdout).Encode(out))
+	return errors.Join(err, json.NewEncoder(stdout).Encode(out))
 }
 
 // checkPortPool checks both WinHv handlers on one device without donating pages.
-func checkPortPool(d device, partition uint64) error {
+func checkPortPool(d device, partition uint64, stdout io.Writer) error {
 	if err := d.activeChild(partition); err != nil {
 		return err
 	}
@@ -673,11 +673,11 @@ func checkPortPool(d device, partition uint64) error {
 		deposit, err = d.winHvPool(partition, callDepositMemory, 0)
 		report.Deposit = &deposit
 	}
-	return errors.Join(err, json.NewEncoder(os.Stdout).Encode(report))
+	return errors.Join(err, json.NewEncoder(stdout).Encode(report))
 }
 
 // fundPortPool binds and journals one fixed deposit before any fixture preparation.
-func fundPortPool(d device, o options) error {
+func fundPortPool(d device, o options, stdout, stderr io.Writer) error {
 	if err := d.activeChild(o.partition); err != nil {
 		return err
 	}
@@ -690,13 +690,13 @@ func fundPortPool(d device, o options) error {
 	}
 	balance, err := d.winHvPool(o.partition, callMemoryBalance, 0)
 	if err != nil {
-		return errors.Join(err, json.NewEncoder(os.Stdout).Encode(balance))
+		return errors.Join(err, json.NewEncoder(stdout).Encode(balance))
 	}
 	check, err := d.winHvPool(o.partition, callDepositMemory, 0)
 	if err != nil {
-		return errors.Join(err, json.NewEncoder(os.Stdout).Encode(check))
+		return errors.Join(err, json.NewEncoder(stdout).Encode(check))
 	}
-	j, err := openJournal(o.session, true, false)
+	j, err := openJournal(o.session, true, false, stdout, stderr)
 	if err != nil {
 		return err
 	}
@@ -721,12 +721,12 @@ func fundPortPool(d device, o options) error {
 	if err == nil {
 		record.Complete, j.Tainted = true, false
 	}
-	return errors.Join(err, j.commit(), json.NewEncoder(os.Stdout).Encode(record))
+	return errors.Join(err, j.commit(), json.NewEncoder(stdout).Encode(record))
 }
 
 // run resolves all local prerequisites before opening hvtest. It never
 // creates, seals or silently selects a VM, and never resumes interrupted writes.
-func run(o options) error {
+func run(o options, stdout, stderr io.Writer) error {
 	if err := requireHost(); err != nil {
 		return err
 	}
@@ -746,7 +746,7 @@ func run(o options) error {
 	}
 	if o.session != "" && o.command != "fund-port-pool" {
 		var err error
-		j, err = openJournal(o.session, o.command == "prepare", o.command == "inventory")
+		j, err = openJournal(o.session, o.command == "prepare", o.command == "inventory", stdout, stderr)
 		if err != nil {
 			return fmt.Errorf("session: %w", err)
 		}
@@ -829,13 +829,13 @@ func run(o options) error {
 	}
 	defer windows.CloseHandle(windows.Handle(d))
 	if o.command == "inventory" {
-		return inventory(d, j, o, i)
+		return inventory(d, j, o, i, stdout)
 	}
 	if o.command == "check-port-pool" {
-		return checkPortPool(d, o.partition)
+		return checkPortPool(d, o.partition, stdout)
 	}
 	if o.command == "fund-port-pool" {
-		return fundPortPool(d, o)
+		return fundPortPool(d, o, stdout, stderr)
 	}
 	if err := d.activeChild(j.Partition); err != nil {
 		return j.stop(fmt.Errorf("workload membership or state could not be revalidated: %w", err))
@@ -887,20 +887,28 @@ func run(o options) error {
 	return errors.New("invalid command")
 }
 
-// main exits before opening a device on help or argument validation failures.
-func main() {
-	o, err := parse(os.Args[1:])
-	if errors.Is(err, flag.ErrHelp) || (len(os.Args) == 2 && (os.Args[1] == "--help" || os.Args[1] == "-h")) {
-		fmt.Print(help)
-		return
+var ErrArguments = errors.New("invalid sealtest diagnostic arguments")
+
+// Run validates the command before opening any session or native device.
+func Run(args []string, stdout, stderr io.Writer) error {
+	return runCLI(args, stdout, stderr, run)
+}
+
+func runCLI(args []string, stdout, stderr io.Writer, execute func(options, io.Writer, io.Writer) error) error {
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+	o, err := parse(args)
+	if errors.Is(err, flag.ErrHelp) || (len(args) == 1 && (args[0] == "--help" || args[0] == "-h")) {
+		_, err := io.WriteString(stdout, help)
+		return err
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprint(os.Stderr, help)
-		os.Exit(2)
+		_, writeErr := io.WriteString(stderr, help)
+		return errors.Join(fmt.Errorf("%w: %w", ErrArguments, err), writeErr)
 	}
-	if err := run(o); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
+	return execute(o, stdout, stderr)
 }

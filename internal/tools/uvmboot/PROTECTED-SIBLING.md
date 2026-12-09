@@ -99,11 +99,12 @@ $Launcher = (Resolve-Path -LiteralPath (Read-Host 'Actual launcher exe')).Path
 $Boot = (Resolve-Path -LiteralPath (Read-Host 'Matched boot directory')).Path
 $Bus = (Resolve-Path -LiteralPath (Read-Host 'Matched sibling_bus.ko')).Path
 $Diag = (Resolve-Path -LiteralPath (Read-Host 'Ordinary baseline hcs_shmem_diag.ko')).Path
+$Session = [IO.Path]::GetFullPath('.\sibling-session.json')
 $globalFlags = @('--debug', '--gcs', '--count', '2', '--parallel', '2')
 $pairFlags = @('--security-hardware', '--root-fs-type', 'none',
     '--boot-files-path', $Boot, '--shared-memory-size', '1048576',
     '--sibling-bus-guest-module', $Bus, '--sibling-diode-uplink',
-    '--sibling-interactive')
+    '--sibling-interactive', '--session', $Session)
 
 # M01: ordinary shared backing/diagnostic handshake, using the same matched v4 guest.
 & $Launcher @globalFlags lcow @pairFlags --shared-memory-two-uvm-proof `
@@ -113,7 +114,9 @@ $pairFlags = @('--security-hardware', '--root-fs-type', 'none',
 Global flags belong **before** `lcow`; LCOW flags follow it. Optional global
 `--cpus` and `--memory` specify CPUs and MiB, respectively. Complete traffic,
 attach and stop checks below and let cleanup finish before another invocation:
-the existing pipe names and VM IDs are shared across runs.
+the standalone VM IDs are still shared across runs. Control pipes are unique to
+each saved session. Pass this same session file to later native attach/stop/seal
+commands, or use `-SessionPath $Session` with the packaged wrappers.
 
 For the protected run, **omit** both ordinary diagnostic flags:
 
@@ -534,10 +537,10 @@ Builds, regressions and H1-H3 hardware acceptance remain pending.
 From separate elevated Windows consoles, using the same actual launcher:
 
 ```powershell
-& $Launcher attach diode
-& $Launcher attach workload
+& $Launcher attach --session $Session diode
+& $Launcher attach --session $Session workload
 # Use a third console to request pair shutdown, including during a pause:
-& $Launcher stop
+& $Launcher stop --session $Session
 ```
 
 Run each attach command in its own console. Shells start in `/run/dtb-exec`.
@@ -641,7 +644,7 @@ containerd-owned Linux pair, wait/attach as desired and choose when to invoke:
 .\run.ps1 seal workload -PartitionSealMask 0x20
 .\run.ps1 seal diode -PartitionSealMask 0
 # Equivalent packaged host client (elevated):
-.\uvmboot-shmem.exe seal --mask 32 workload
+.\uvmboot-shmem.exe seal --session $Session --mask 32 workload
 ```
 
 An explicit uint64 mask and exactly one role are required, including zero and

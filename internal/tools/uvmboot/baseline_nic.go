@@ -9,8 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/urfave/cli"
-
 	"github.com/Microsoft/hcsshim/internal/uvm"
 )
 
@@ -39,10 +37,10 @@ func baselineNICUp(nic *diodeUplink) string {
 		"ip route add default via " + nic.gateway + " dev $up; "
 }
 
-func baselineCommand(ctx context.Context, c *cli.Context, vm *uvm.UtilityVM) (string, func(), error) {
-	tool := c.String(baselineNICArgName)
+func baselineCommand(ctx context.Context, c *launchOptions, vm *uvm.UtilityVM) (string, func(), error) {
+	tool := c.BaselineNIC
 	if tool == "" {
-		tool = c.String(baselinePairArgName)
+		tool = c.BaselinePair
 	}
 	if err := vm.Share(ctx, tool, "/run/diode-tcpbulk", true); err != nil {
 		return "", nil, fmt.Errorf("share diode_tcpbulk: %w", err)
@@ -50,19 +48,11 @@ func baselineCommand(ctx context.Context, c *cli.Context, vm *uvm.UtilityVM) (st
 	if err := vm.Share(ctx, filepath.Join(filepath.Dir(tool), iperfGuestName), iperfGuestShare, true); err != nil {
 		return "", nil, fmt.Errorf("share %s: %w", iperfGuestName, err)
 	}
-	if c.String(networkBenchmarkScriptArgName) != "" {
-		if err := vm.Share(ctx, filepath.Join(filepath.Dir(tool), "diode-controller"), "/run/diode-controller", true); err != nil {
-			return "", nil, fmt.Errorf("share benchmark diagnostics: %w", err)
-		}
-	}
 	nic, cleanup, err := attachDiodeUplink(ctx, vm)
 	if err != nil {
 		return "", nil, err
 	}
-	if c.IsSet(baselineNICArgName) {
-		if c.String(networkBenchmarkScriptArgName) != "" {
-			return baselineNICUp(nic) + networkBenchmarkClient(c, "baseline"), cleanup, nil
-		}
+	if c.isSet(baselineNICArgName) {
 		// iperf retries its connect for 30s while the NIC comes up.
 		return baselineNICUp(nic) + hostEndpointTests(), cleanup, nil
 	}

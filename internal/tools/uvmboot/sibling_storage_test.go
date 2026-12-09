@@ -213,7 +213,7 @@ func TestProtectedSiblingStoragePlan(t *testing.T) {
 		"wrong-lun", "missing-lun", "mismatched-root", "unknown-field", "trailing-json",
 	} {
 		c := storageTestContext(t, protectedSiblingTestArgs(t, true)...)
-		plan, err := loadSiblingStoragePlan(c)
+		plan, err := loadSiblingStoragePlan(testLaunchOptions(t, c))
 		if err != nil || plan == nil {
 			t.Fatalf("valid protected root plan: %+v, %v", plan, err)
 		}
@@ -250,7 +250,7 @@ func TestProtectedSiblingStoragePlan(t *testing.T) {
 		if err := os.WriteFile(c.String(siblingStorageBackendsArgName), []byte(input), 0600); err != nil {
 			t.Fatal(err)
 		}
-		loaded, err := loadSiblingStoragePlan(c)
+		loaded, err := loadSiblingStoragePlan(testLaunchOptions(t, c))
 		if (err != nil) != (name != "valid") {
 			t.Fatalf("%s: plan=%+v error=%v", name, loaded, err)
 		}
@@ -295,7 +295,7 @@ func TestSiblingStorageCLIRejectsInvalidModesBeforeHostWork(t *testing.T) {
 	}
 	valid := []string{"--" + siblingStorageBackendsArgName, path,
 		"--" + sharedMemoryTwoUVMArgName, "--" + siblingBusGuestModuleArgName, "sibling_bus.ko"}
-	if loaded, err := loadSiblingStoragePlan(storageTestContext(t, valid...)); err != nil || loaded == nil {
+	if loaded, err := loadSiblingStoragePlan(testLaunchOptions(t, storageTestContext(t, valid...))); err != nil || loaded == nil {
 		t.Fatalf("valid backend plan: %+v, %v", loaded, err)
 	}
 	for _, args := range [][]string{
@@ -306,15 +306,15 @@ func TestSiblingStorageCLIRejectsInvalidModesBeforeHostWork(t *testing.T) {
 		append(append([]string{}, valid...), "--"+sharedMemoryMappingOnlyArgName),
 		append(append([]string{}, valid...), "--"+sharedMemoryGuestInventoryArgName),
 	} {
-		if _, err := loadSiblingStoragePlan(storageTestContext(t, args...)); err == nil {
+		if _, err := loadSiblingStoragePlan(testLaunchOptions(t, storageTestContext(t, args...))); err == nil {
 			t.Fatalf("accepted invalid backend configuration: %v", args)
 		}
 		mixed := storageTestContext(t, append(append([]string{}, valid...), "--"+unikraftPackageArgName, "optional-package")...)
-		loaded, err := loadSiblingStoragePlan(mixed)
+		loaded, err := loadSiblingStoragePlan(testLaunchOptions(t, mixed))
 		if err != nil || loaded == nil {
 			t.Fatalf("Unikraft must reuse storage plan validation: %v", err)
 		}
-		if _, err := loadUnikraftConfig(mixed, loaded); err == nil {
+		if _, err := loadUnikraftConfig(testLaunchOptions(t, mixed), loaded); err == nil {
 			t.Fatal("accepted incomplete Unikraft package configuration")
 		}
 	}
@@ -322,14 +322,14 @@ func TestSiblingStorageCLIRejectsInvalidModesBeforeHostWork(t *testing.T) {
 	if err := wrongCount.GlobalSet(countArgName, "1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadSiblingStoragePlan(wrongCount); err == nil {
+	if _, err := loadSiblingStoragePlan(testLaunchOptions(t, wrongCount)); err == nil {
 		t.Fatal("accepted a one-VM backend setup")
 	}
 	useGCS = false
-	if _, err := loadSiblingStoragePlan(storageTestContext(t, valid...)); err == nil {
+	if _, err := loadSiblingStoragePlan(testLaunchOptions(t, storageTestContext(t, valid...))); err == nil {
 		t.Fatal("accepted backend preparation without GCS")
 	}
-	if loaded, err := loadSiblingStoragePlan(storageTestContext(t)); err != nil || loaded != nil {
+	if loaded, err := loadSiblingStoragePlan(testLaunchOptions(t, storageTestContext(t))); err != nil || loaded != nil {
 		t.Fatalf("changed default without backend option: %+v, %v", loaded, err)
 	}
 }
@@ -346,7 +346,7 @@ func TestSiblingStorageValidateOnlyDoesNotStartVMs(t *testing.T) {
 	if err := lcowCommand.Action.(func(*cli.Context) error)(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadSiblingStoragePlan(storageTestContext(t, "--"+validateStorageBackendsArgName)); err == nil {
+	if _, err := loadSiblingStoragePlan(testLaunchOptions(t, storageTestContext(t, "--"+validateStorageBackendsArgName))); err == nil {
 		t.Fatal("accepted validation without a plan")
 	}
 }

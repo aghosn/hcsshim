@@ -1,6 +1,6 @@
 //go:build windows
 
-package main
+package sealtesthost
 
 import (
 	"bytes"
@@ -147,8 +147,9 @@ type attempt struct {
 }
 
 type journal struct {
-	file *os.File
-	size int
+	file           *os.File
+	size           int
+	stdout, stderr io.Writer
 	sessionData
 }
 
@@ -441,7 +442,7 @@ func (s *sessionData) validate() error {
 
 // openJournal holds the actual file exclusively across validation, IOCTLs and
 // commit. A torn last line fails closed; no writer truncates history.
-func openJournal(path string, create, readOnly bool) (*journal, error) {
+func openJournal(path string, create, readOnly bool, stdout, stderr io.Writer) (*journal, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
@@ -467,7 +468,7 @@ func openJournal(path string, create, readOnly bool) (*journal, error) {
 		return nil, err
 	}
 	f := os.NewFile(uintptr(h), path)
-	j := &journal{file: f}
+	j := &journal{file: f, stdout: stdout, stderr: stderr}
 	success := false
 	defer func() {
 		if !success {
@@ -565,7 +566,7 @@ func (j *journal) mutate(s selection, phase, operation string, page *uint32, run
 	if err := j.commit(); err != nil {
 		return fmt.Errorf("persist mutation intent: %w", err)
 	}
-	if _, err := fmt.Fprintf(os.Stderr, "dispatch attempt=%d case=%s phase=%s cpu=%d generation=%s fixture=%q operation=%s\n",
+	if _, err := fmt.Fprintf(j.stderr, "dispatch attempt=%d case=%s phase=%s cpu=%d generation=%s fixture=%q operation=%s\n",
 		id, s.Case, phase, s.CPU, j.Generation, a.FixtureID, operation); err != nil {
 		return err
 	}
@@ -578,7 +579,7 @@ func (j *journal) mutate(s selection, phase, operation string, page *uint32, run
 		j.Tainted = false
 	}
 	saveErr := j.commit()
-	if printErr := json.NewEncoder(os.Stdout).Encode(a); printErr != nil {
+	if printErr := json.NewEncoder(j.stdout).Encode(a); printErr != nil {
 		return errors.Join(saveErr, err, printErr)
 	}
 	if saveErr != nil {

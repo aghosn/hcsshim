@@ -100,6 +100,10 @@ func main() {
 	}
 
 	app.Commands = []cli.Command{
+		launchConfigCommand("plan"),
+		launchConfigCommand("start"),
+		guestCommand,
+		diagnosticCommand,
 		cpuTopologyCommand,
 		cpuGroupCommand,
 		lcowCommand,
@@ -108,15 +112,17 @@ func main() {
 		siblingAttachCommand,
 		siblingSealCommand,
 		siblingStopCommand,
-		siblingContainerCommand,
 		siblingRuntimeConfigCommand,
 	}
 
 	app.Before = func(c *cli.Context) error {
-		if err := prepareVMResources(c); err != nil {
-			return err
+		command := c.Args().First()
+		if command != "plan" && command != "start" {
+			if err := prepareVMResources(c); err != nil {
+				return err
+			}
 		}
-		if !winapi.IsElevated() {
+		if !winapi.IsElevated() && command != "guest" && command != "diagnostic" && command != "plan" && command != "start" {
 			return fmt.Errorf("%s must be run in an elevated context", c.App.Name)
 		}
 
@@ -170,7 +176,10 @@ func runMany(c *cli.Context, runFunc uvmRunFunc) {
 	_ = c.IsSet("help")
 	_ = c.GlobalIsSet("help")
 
-	parallelCount := c.GlobalInt(parallelArgName)
+	runVMWorkers(c.GlobalInt(countArgName), c.GlobalInt(parallelArgName), c.GlobalBool(measureArgName), runFunc)
+}
+
+func runVMWorkers(count, parallelCount int, measure bool, runFunc uvmRunFunc) {
 
 	var wg sync.WaitGroup
 	wg.Add(parallelCount)
@@ -188,13 +197,13 @@ func runMany(c *cli.Context, runFunc uvmRunFunc) {
 	}
 
 	start := time.Now()
-	for i := 0; i < c.GlobalInt(countArgName); i++ {
+	for i := 0; i < count; i++ {
 		workChan <- i
 	}
 
 	close(workChan)
 	wg.Wait()
-	if c.GlobalBool(measureArgName) {
+	if measure {
 		fmt.Println("Elapsed time:", time.Since(start))
 	}
 }

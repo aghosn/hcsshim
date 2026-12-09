@@ -69,7 +69,7 @@ func startStandalone(ctx context.Context, base *uvm.OptionsLCOW, config *Config)
 		return nil, fmt.Errorf("start standalone workload: %w", err)
 	}
 	if config.Interactive {
-		pair.interactiveCloser, err = startPairShells(pair)
+		pair.interactiveCloser, err = startPairShells(pair, config.directory)
 		if err != nil {
 			return nil, fmt.Errorf("start standalone workload shell: %w", err)
 		}

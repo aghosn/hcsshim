@@ -62,7 +62,7 @@ const (
 	sharedMemoryGuestModuleArgName    = "shared-memory-guest-module"
 	siblingBusGuestModuleArgName      = "sibling-bus-guest-module"
 	siblingDiodeUplinkArgName         = "sibling-diode-uplink"
-	siblingOpenShellBundleArgName     = "sibling-openshell-bundle"
+	siblingVsockOnlyArgName           = "sibling-vsock-only"
 	protectedSharedMemoryArgName      = "protected-shared-memory"
 	diodePartitionSealMaskArgName     = "diode-partition-seal-mask"
 	workloadPartitionSealMaskArgName  = "workload-partition-seal-mask"
@@ -78,7 +78,28 @@ var (
 var lcowCommand = cli.Command{
 	Name:  "lcow",
 	Usage: "Boot an LCOW UVM",
-	Flags: []cli.Flag{
+	Flags: lcowFlags(),
+
+	// Action validates LCOW flags, owns the shared section and worker lifetimes,
+	// and returns setup/worker/mapping failures through the existing cleanup.
+	// Protected opt-in transfers the entire pair lifetime to its separate owner
+	// before ordinary allocation, diagnostics, or independent worker defers.
+	// Protected-only controls are rejected even without opt-in; typed flag
+	// parsing rejects malformed/overflowing uint64 values before this action.
+	// Mapping-only observations retain full uint64 page indices under mappingMu;
+	// runMany joins workers before comparison. Byte-GPA conversion errors fail
+	// the run rather than allowing wrapped addresses into success diagnostics.
+	Action: func(c *cli.Context) error {
+		o, err := launchOptionsFromCLI(c)
+		if err != nil {
+			return err
+		}
+		return runLCOWLaunch(o)
+	},
+}
+
+func lcowFlags() []cli.Flag {
+	return []cli.Flag{
 		cli.BoolFlag{
 			Name: protectedSharedMemoryArgName,
 			Usage: "Run the interactive SNP diode/workload pair with native protected Bootstrap/Import startup; " +
@@ -275,11 +296,11 @@ var lcowCommand = cli.Command{
 				diodeUplinkNetworkName + " HNS NAT network, NAT the workload " +
 				"through it and route the workload's default traffic via the diode.",
 		},
-		cli.StringFlag{
-			Name: siblingOpenShellBundleArgName,
-			Usage: "Optional OpenShell tar bundle for an interactive sibling pair. " +
-				"Run gateway/supervisor on the diode and a network-isolated sandbox " +
-				"on the workload; do not load either sibling IP driver.",
+		cli.BoolFlag{
+			Name: siblingVsockOnlyArgName,
+			Usage: "Initialize sibling AF_VSOCK without sibling IP interfaces or NAT. " +
+				"Optional --sibling-diode-uplink attaches an uplink on the diode only. " +
+				"Run --exec/--exec-file after transport setup with UVMBOOT_SIBLING_ROLE=diode|workload.",
 		},
 		cli.StringFlag{
 			Name: baselineNICArgName,
@@ -308,6 +329,7 @@ var lcowCommand = cli.Command{
 			Usage: "With the two-UVM sibling network, run no tests and keep both UVMs " +
 				"running for \"attach workload|diode\" until \"stop\".",
 		},
+		siblingSessionFlag,
 		cli.StringFlag{
 			Name: cpuGroupLPsArgName,
 			Usage: "Pin each UVM to a host CPU group: semicolon-separated logical " +
@@ -318,614 +340,547 @@ var lcowCommand = cli.Command{
 			Usage: "Optional comma-separated scheduling priorities (0-7), one per UVM. " +
 				"Requires CPU affinity; creates distinct groups even for identical LP lists.",
 		},
-		cli.StringFlag{
-			Name:  networkBenchmarkScriptArgName,
-			Usage: "Run this network-only benchmark shell script against an external LAN iperf2 server.",
-		},
-		cli.StringFlag{
-			Name:  baselineVsockArgName,
-			Usage: "Runtime directory for the two-SNP-UVM host-relayed vSock/TUN benchmark (no sibling shared memory)",
-		},
-		cli.StringFlag{
-			Name:  networkBenchmarkServerArgName,
-			Usage: "External LAN server IPv4 address (not this host or a test-network endpoint).",
-		},
-		cli.IntFlag{
-			Name:  networkBenchmarkPortArgName,
-			Value: 5201,
-			Usage: "External iperf2 base port; port+1 is used for concurrent bulk load.",
-		},
-		cli.DurationFlag{
-			Name:  networkBenchmarkTimeoutArgName,
-			Value: time.Hour,
-			Usage: "Hard deadline for the complete network-only VM run, including startup.",
-		},
-		cli.BoolFlag{
-			Name:  networkBenchmarkNoSMTArgName,
-			Usage: "Use a two-physical-core budget with host SMT disabled, for a baseline or shared-affinity pair.",
-		},
-		cli.BoolFlag{
-			Name:  networkBenchmarkSMTOffPlacementArgName,
-			Usage: "Use caller-verified SMT-off debugging placement with one LP per physical core and per-VM VP counts.",
-		},
-		cli.StringFlag{
-			Name:  networkBenchmarkIdleArgName,
-			Value: "poll",
-			Usage: "Required guest boot idle policy for network benchmarks: poll or halt.",
-		},
-		cli.StringFlag{
-			Name:  networkBenchmarkDiodeIdleArgName,
-			Usage: "Diode idle policy override: poll or halt. Mixed Linux pairs require network-workload.vmgs; Unikraft pairs retain sibling-root.vmgs.",
-		},
-		cli.StringFlag{Name: storageBenchmarkScriptArgName, Usage: "Run the disposable ext4 fio experiment."},
-		cli.StringFlag{Name: storageBenchmarkDiskArgName, Usage: "New disposable benchmark VHDX copy."},
-		cli.StringFlag{Name: storageBenchmarkOutputArgName, Usage: "Empty result directory shared with the guests."},
-		cli.DurationFlag{Name: storageBenchmarkTimeoutArgName, Value: 6 * time.Hour},
-		cli.IntFlag{Name: storageBenchmarkIOArgName, Value: 10240},
-		cli.IntFlag{Name: storageBenchmarkSyncIOArgName, Value: 128},
-		cli.IntFlag{Name: storageBenchmarkSizeArgName, Value: 1024},
-		cli.BoolFlag{Name: storageBenchmarkSmokeArgName},
-		cli.BoolFlag{Name: storageBenchmarkTestArgName, Usage: "Run the reduced storage performance-validation campaign."},
-		cli.BoolFlag{Name: storageBenchmarkStatsArgName},
-		cli.BoolFlag{Name: storageBenchmarkLatencyArgName, Usage: "Run only the fixed-operation QD1 latency experiment."},
-		cli.BoolFlag{Name: storageBenchmarkThroughputArgName, Usage: "Run only the timed QD32 bulk throughput experiment."},
-		cli.StringFlag{Name: storageBenchmarkIdleArgName, Value: "halt", Usage: "Storage workload idle policy: poll or halt."},
-		cli.StringFlag{Name: storageBenchmarkDiodeIdleArgName, Usage: "Storage diode idle policy override: poll or halt."},
-	},
-	// Action validates LCOW flags, owns the shared section and worker lifetimes,
-	// and returns setup/worker/mapping failures through the existing cleanup.
-	// Protected opt-in transfers the entire pair lifetime to its separate owner
-	// before ordinary allocation, diagnostics, or independent worker defers.
-	// Protected-only controls are rejected even without opt-in; typed flag
-	// parsing rejects malformed/overflowing uint64 values before this action.
-	// Mapping-only observations retain full uint64 page indices under mappingMu;
-	// runMany joins workers before comparison. Byte-GPA conversion errors fail
-	// the run rather than allowing wrapped addresses into success diagnostics.
-	Action: func(c *cli.Context) (resultErr error) {
-		if err := prepareVMResources(c); err != nil {
-			return err
+	}
+}
+
+func runLCOWLaunch(c *launchOptions) (resultErr error) {
+	if c.isSet(siblingSessionArgName) && !c.SiblingInteractive {
+		return errors.New("--session requires --sibling-interactive")
+	}
+	if err := validateProtectedPartitionCLI(c); err != nil {
+		return err
+	}
+	if err := validateSiblingVsockOnly(c); err != nil {
+		return err
+	}
+	if err := preparePageMetadataOutput(c); err != nil {
+		return err
+	}
+	if c.ProtectedSharedMemory {
+		return runProtectedSibling(c)
+	}
+	execCommand, err := loadExecCommand(c)
+	if err != nil {
+		return err
+	}
+	storagePlan, err := loadSiblingStoragePlan(c)
+	if err != nil {
+		return err
+	}
+	if c.ValidateStorageBackends {
+		data, err := json.Marshal(storagePlan)
+		if err != nil {
+			return fmt.Errorf("encode sibling storage backend plan: %w", err)
 		}
-		if err := validateProtectedPartitionCLI(c); err != nil {
-			return err
+		_, err = fmt.Printf("storage_backend_plan: %s\n", data)
+		return err
+	}
+	unikraft, err := loadUnikraftConfig(c, storagePlan)
+	if err != nil {
+		return err
+	}
+	benchSeconds = c.BenchSeconds
+	if benchSeconds < 1 {
+		return fmt.Errorf("--%s must be at least 1", benchSecondsArgName)
+	}
+	if siblingTests, err = parseSiblingTests(c.SiblingTests); err != nil {
+		return err
+	}
+	if siblingInteractive = c.SiblingInteractive; siblingInteractive {
+		if !c.SharedMemoryTwoUVM {
+			return fmt.Errorf("--%s requires --%s", siblingInteractiveArgName, sharedMemoryTwoUVMArgName)
 		}
-		if err := preparePageMetadataOutput(c); err != nil {
-			return err
+		siblingTests = map[string]bool{}
+	}
+	cpuGroupLPs, err := parseCPUGroupLPs(c.CPUGroupLPs)
+	if err != nil {
+		return err
+	}
+	cpuGroupPriorities, err := parseCPUGroupPriorities(c.CPUGroupPriorities)
+	if err != nil {
+		return err
+	}
+	if c.isSet(cpuGroupPrioritiesArgName) && len(cpuGroupPriorities) == 0 {
+		return fmt.Errorf("--%s cannot be empty", cpuGroupPrioritiesArgName)
+	}
+	runCtx := context.Background()
+	var cancelRun context.CancelCauseFunc
+	if siblingInteractive || unikraft != nil || c.SiblingGCSRelay {
+		runCtx, cancelRun = context.WithCancelCause(runCtx)
+		defer cancelRun(nil)
+	}
+	cpuGroups, err := prepareCPUGroups(context.Background(), cpuGroupLPs,
+		c.Count, hostCPUGroupOperations, cpuGroupPriorities...)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		resultErr = errors.Join(resultErr, cpuGroups.close(context.Background()))
+	}()
+	for _, report := range cpuGroups.reports {
+		data, err := json.Marshal(report)
+		if err != nil {
+			return fmt.Errorf("encode CPU group configuration: %w", err)
 		}
-		if c.Bool(protectedSharedMemoryArgName) {
-			return runProtectedSibling(c)
+		fmt.Printf("cpu_group_config: %s\n", data)
+	}
+
+	if c.SharedMemoryGuestInventory &&
+		(c.SharedMemoryMappingOnly ||
+			c.SharedMemoryTwoUVM) {
+		return fmt.Errorf(
+			"--%s is mutually exclusive with --%s and --%s",
+			sharedMemoryGuestInventoryArgName,
+			sharedMemoryMappingOnlyArgName,
+			sharedMemoryTwoUVMArgName,
+		)
+	}
+	if c.SharedMemoryGuestInventory &&
+		!c.isSet(sharedMemorySizeArgName) {
+		return fmt.Errorf(
+			"--%s requires --%s",
+			sharedMemoryGuestInventoryArgName,
+			sharedMemorySizeArgName,
+		)
+	}
+	if c.isSet(sharedMemoryGuestModuleArgName) {
+		if !c.GCS {
+			return fmt.Errorf(
+				"--%s requires --gcs",
+				sharedMemoryGuestModuleArgName,
+			)
 		}
-		execCommand, err := loadExecCommand(c)
+		if !c.isSet(sharedMemorySizeArgName) {
+			return fmt.Errorf(
+				"--%s requires --%s",
+				sharedMemoryGuestModuleArgName,
+				sharedMemorySizeArgName,
+			)
+		}
+		if !c.SiblingVsockOnly && (c.isSet(execCommandLineArgName) || c.isSet(execFileArgName)) {
+			return fmt.Errorf(
+				"--%s is mutually exclusive with --%s and --%s",
+				sharedMemoryGuestModuleArgName,
+				execCommandLineArgName,
+				execFileArgName,
+			)
+		}
+		if !c.SharedMemoryTwoUVM &&
+			(c.Count != 1 ||
+				c.Parallel != 1) {
+			return fmt.Errorf(
+				"--%s requires --count 1 --parallel 1",
+				sharedMemoryGuestModuleArgName,
+			)
+		}
+		if c.SharedMemoryMappingOnly ||
+			c.SharedMemoryGuestInventory {
+			return fmt.Errorf(
+				"--%s is incompatible with other shared-memory "+
+					"diagnostic modes",
+				sharedMemoryGuestModuleArgName,
+			)
+		}
+		if _, err := os.Stat(c.SharedMemoryGuestModule); err != nil {
+			return fmt.Errorf(
+				"inspect shared-memory guest module: %w",
+				err,
+			)
+		}
+	}
+	if c.isSet(siblingBusGuestModuleArgName) {
+		if (!c.isSet(sharedMemoryGuestModuleArgName) && unikraft == nil) ||
+			!c.SharedMemoryTwoUVM {
+			return fmt.Errorf(
+				"--%s requires --%s and --%s",
+				siblingBusGuestModuleArgName,
+				sharedMemoryGuestModuleArgName,
+				sharedMemoryTwoUVMArgName,
+			)
+		}
+		if _, err := os.Stat(c.SiblingBusGuestModule); err != nil {
+			return fmt.Errorf("inspect sibling-bus guest module: %w", err)
+		}
+	}
+	if c.SiblingGCSRelay && (!c.GCS || !siblingInteractive ||
+		!c.SharedMemoryTwoUVM || !c.SiblingStorageRoot ||
+		c.SiblingBusGuestModule == "") {
+		return fmt.Errorf("--%s requires an interactive sibling-root pair", siblingGCSRelayArgName)
+	}
+	for _, flag := range []struct {
+		name  string
+		count int
+		path  string
+	}{{baselineNICArgName, 1, c.BaselineNIC}, {baselinePairArgName, 2, c.BaselinePair}} {
+		if !c.isSet(flag.name) {
+			continue
+		}
+		if !c.GCS || c.Count != flag.count ||
+			c.Parallel != flag.count {
+			return fmt.Errorf("--%s requires --gcs --count %d --parallel %d",
+				flag.name, flag.count, flag.count)
+		}
+		if c.isSet(sharedMemorySizeArgName) || c.isSet(sharedMemoryNameArgName) ||
+			c.SharedMemoryTwoUVM || c.isSet(execCommandLineArgName) ||
+			c.isSet(execFileArgName) || (c.isSet(baselineNICArgName) && c.isSet(baselinePairArgName)) {
+			return fmt.Errorf("--%s is mutually exclusive with shared memory, the other "+
+				"baseline and --%s/--%s", flag.name, execCommandLineArgName, execFileArgName)
+		}
+		if _, err := os.Stat(flag.path); err != nil {
+			return fmt.Errorf("inspect diode_tcpbulk: %w", err)
+		}
+	}
+	if unikraft == nil && (c.isSet(baselineNICArgName) ||
+		(c.SiblingDiodeUplink && !c.SiblingVsockOnly)) {
+		stop, err := startHostEndpoint()
 		if err != nil {
 			return err
 		}
-		storagePlan, err := loadSiblingStoragePlan(c)
+		defer stop()
+	}
+	if c.SharedMemoryMappingOnly &&
+		c.SharedMemoryTwoUVM {
+		return fmt.Errorf(
+			"--%s and --%s are mutually exclusive",
+			sharedMemoryMappingOnlyArgName,
+			sharedMemoryTwoUVMArgName,
+		)
+	}
+	if c.SharedMemoryMappingOnly {
+		if !c.isSet(sharedMemorySizeArgName) {
+			return fmt.Errorf(
+				"--%s requires --%s",
+				sharedMemoryMappingOnlyArgName,
+				sharedMemorySizeArgName,
+			)
+		}
+		if c.SharedMemoryObserve <= 0 {
+			return fmt.Errorf(
+				"--%s requires a positive --%s",
+				sharedMemoryMappingOnlyArgName,
+				sharedMemoryObserveArgName,
+			)
+		}
+	}
+	if c.SharedMemoryTwoUVM {
+		if c.Count != 2 ||
+			c.Parallel != 2 {
+			return fmt.Errorf(
+				"--%s requires --count 2 --parallel 2",
+				sharedMemoryTwoUVMArgName,
+			)
+		}
+		if unikraft == nil && !c.isSet(sharedMemoryGuestModuleArgName) &&
+			c.SharedMemoryObserve < 6*time.Second {
+			return fmt.Errorf(
+				"--%s requires --%s of at least 6s",
+				sharedMemoryTwoUVMArgName,
+				sharedMemoryObserveArgName,
+			)
+		}
+	}
+
+	var stopRequests <-chan struct{}
+	var controlSession *sibling.ControlSession
+	if siblingInteractive {
+		controlSession, err = newSiblingControlSession(c)
 		if err != nil {
 			return err
 		}
-		if c.Bool(validateStorageBackendsArgName) {
-			data, err := json.Marshal(storagePlan)
-			if err != nil {
-				return fmt.Errorf("encode sibling storage backend plan: %w", err)
+		defer func() { resultErr = errors.Join(resultErr, controlSession.Close()) }()
+		stopServer, err := sibling.NewShellServer(runCtx, controlSession, nil, func(cause error) {
+			if cause != nil {
+				cancelRun(cause)
 			}
-			_, err = fmt.Printf("storage_backend_plan: %s\n", data)
-			return err
-		}
-		var unikraft *unikraftConfig
-		if c.String(storageBenchmarkScriptArgName) == "" {
-			unikraft, err = loadUnikraftConfig(c, storagePlan)
-			if err != nil {
-				return err
-			}
-		}
-		benchSeconds = c.Int(benchSecondsArgName)
-		if benchSeconds < 1 {
-			return fmt.Errorf("--%s must be at least 1", benchSecondsArgName)
-		}
-		if siblingTests, err = parseSiblingTests(c.String(siblingTestsArgName)); err != nil {
-			return err
-		}
-		if siblingInteractive = c.Bool(siblingInteractiveArgName); siblingInteractive {
-			if !c.Bool(sharedMemoryTwoUVMArgName) {
-				return fmt.Errorf("--%s requires --%s", siblingInteractiveArgName, sharedMemoryTwoUVMArgName)
-			}
-			siblingTests = map[string]bool{}
-		}
-		cpuGroupLPs, err := parseCPUGroupLPs(c.String(cpuGroupLPsArgName))
-		if err != nil {
-			return err
-		}
-		cpuGroupPriorities, err := parseCPUGroupPriorities(c.String(cpuGroupPrioritiesArgName))
-		if err != nil {
-			return err
-		}
-		if c.IsSet(cpuGroupPrioritiesArgName) && len(cpuGroupPriorities) == 0 {
-			return fmt.Errorf("--%s cannot be empty", cpuGroupPrioritiesArgName)
-		}
-		if err := validateNetworkBenchmark(c, cpuGroupLPs); err != nil {
-			return err
-		}
-		if err := validateStorageBenchmark(c, cpuGroupLPs, storagePlan); err != nil {
-			return err
-		}
-		benchmarkCtx := context.Background()
-		var cancelBenchmark context.CancelFunc
-		if unikraft != nil || c.Bool(siblingGCSRelayArgName) {
-			benchmarkCtx, cancelBenchmark = context.WithCancel(benchmarkCtx)
-			defer cancelBenchmark()
-		}
-		if c.String(networkBenchmarkScriptArgName) != "" || c.String(storageBenchmarkScriptArgName) != "" {
-			topology, err := hostProcessorTopology(benchmarkCtx)
-			if err != nil {
-				return err
-			}
-			if err := validateBenchmarkCPUPlacement(c, topology, cpuGroupLPs); err != nil {
-				return err
-			}
-			siblingTests = map[string]bool{}
-			var cancel context.CancelFunc
-			timeout := c.Duration(networkBenchmarkTimeoutArgName)
-			if c.String(storageBenchmarkScriptArgName) != "" {
-				timeout = c.Duration(storageBenchmarkTimeoutArgName)
-			}
-			benchmarkCtx, cancel = context.WithTimeout(benchmarkCtx, timeout)
-			cancelBenchmark = cancel
-			defer cancel()
-		}
-		if c.String(storageBenchmarkScriptArgName) != "" {
-			return runProductionStorageBenchmark(benchmarkCtx, c, cpuGroupLPs, cpuGroupPriorities)
-		}
-		cpuGroups, err := prepareCPUGroups(context.Background(), cpuGroupLPs,
-			c.GlobalInt(countArgName), hostCPUGroupOperations, cpuGroupPriorities...)
+		})
 		if err != nil {
 			return err
 		}
 		defer func() {
-			resultErr = errors.Join(resultErr, cpuGroups.close(context.Background()))
+			resultErr = errors.Join(resultErr, cleanupLCOWResources(stopServer.CloseAndWait))
 		}()
-		for _, report := range cpuGroups.reports {
-			data, err := json.Marshal(report)
-			if err != nil {
-				return fmt.Errorf("encode CPU group configuration: %w", err)
-			}
-			fmt.Printf("cpu_group_config: %s\n", data)
+		stopRequests = stopServer.Stopped()
+	}
+
+	var section *sharedMemorySection
+	var siblingCommunicationGroupID string
+	if c.SharedMemoryTwoUVM {
+		groupID, err := guid.NewV4()
+		if err != nil {
+			return fmt.Errorf("create sibling communication group ID: %w", err)
+		}
+		siblingCommunicationGroupID = groupID.String()
+		logrus.WithField("group-id", siblingCommunicationGroupID).
+			Info("created sibling communication group")
+	}
+
+	if c.isSet(sharedMemoryNameArgName) || c.isSet(sharedMemorySizeArgName) {
+		name := c.SharedMemoryName
+		size := c.SharedMemorySize
+		if name == "" {
+			name = fmt.Sprintf("hcsshim-uvmboot-shared-%d", os.Getpid())
 		}
 
-		if c.Bool(sharedMemoryGuestInventoryArgName) &&
-			(c.Bool(sharedMemoryMappingOnlyArgName) ||
-				c.Bool(sharedMemoryTwoUVMArgName)) {
-			return fmt.Errorf(
-				"--%s is mutually exclusive with --%s and --%s",
-				sharedMemoryGuestInventoryArgName,
-				sharedMemoryMappingOnlyArgName,
-				sharedMemoryTwoUVMArgName,
+		var err error
+		section, err = createSharedMemorySection(name, size)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err := section.Close(); err != nil {
+				logrus.WithError(err).Warn("failed to close shared-memory section")
+			}
+		}()
+
+		logrus.WithFields(logrus.Fields{
+			"section":     section.name,
+			"hcs-section": section.hcsName,
+			"size":        section.size,
+			"seed":        "HCSHMEM1-HOST-SEED",
+		}).Info("created shared-memory section")
+	}
+
+	var (
+		mappingMu      sync.Mutex
+		mappingAddress = make(map[string]uint64)
+	)
+	var gcsRelay *siblingGCSRelay
+	if c.SiblingGCSRelay {
+		gcsRelay = &siblingGCSRelay{diode: make(chan *uvm.UtilityVM, 1)}
+	}
+	firstErr := runLCOWWorkers(c, runCtx, cancelRun, unikraft != nil || gcsRelay != nil, func(ctx context.Context, id string) error {
+		if unikraft != nil && id == "uvmboot-0" {
+			cpuGroup, err := cpuGroups.groupForVM(id)
+			if err != nil {
+				return err
+			}
+			return runUnikraftProvider(ctx, c, unikraft, storagePlan, siblingCommunicationGroupID, cpuGroup, section, gcsRelay)
+		}
+		options, err := createLCOWOptions(ctx, c, id)
+		if err != nil {
+			return err
+		}
+		options.CPUGroupID, err = cpuGroups.groupForVM(id)
+		if err != nil {
+			return err
+		}
+		if options.CPUGroupID != "" {
+			fmt.Printf("cpu group: %s id=%s\n", id, options.CPUGroupID)
+		}
+		if c.isSet(securityHardwareFlag) {
+			options.BundleDirectory, err = newLCOWBundleDirectory(id)
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(options.BundleDirectory)
+		}
+		if !c.GCS && execCommand != "" {
+			options.ExecCommandLine = execCommand
+		}
+		if section != nil {
+			options.SharedMemoryRegions = []hcsschema.SharedMemoryRegion{
+				{
+					SectionName:     section.hcsName,
+					Length:          int32(section.size),
+					AllowGuestWrite: true,
+				},
+			}
+		}
+		if siblingCommunicationGroupID != "" {
+			endpoint, err := siblingCommunicationEndpoint(
+				id,
+				siblingCommunicationGroupID,
 			)
-		}
-		if c.Bool(sharedMemoryGuestInventoryArgName) &&
-			!c.IsSet(sharedMemorySizeArgName) {
-			return fmt.Errorf(
-				"--%s requires --%s",
-				sharedMemoryGuestInventoryArgName,
-				sharedMemorySizeArgName,
-			)
-		}
-		if c.IsSet(sharedMemoryGuestModuleArgName) {
-			if !useGCS {
-				return fmt.Errorf(
-					"--%s requires --gcs",
-					sharedMemoryGuestModuleArgName,
-				)
-			}
-			if !c.IsSet(sharedMemorySizeArgName) {
-				return fmt.Errorf(
-					"--%s requires --%s",
-					sharedMemoryGuestModuleArgName,
-					sharedMemorySizeArgName,
-				)
-			}
-			if c.IsSet(execCommandLineArgName) || c.IsSet(execFileArgName) {
-				return fmt.Errorf(
-					"--%s is mutually exclusive with --%s and --%s",
-					sharedMemoryGuestModuleArgName,
-					execCommandLineArgName,
-					execFileArgName,
-				)
-			}
-			if !c.Bool(sharedMemoryTwoUVMArgName) &&
-				(c.GlobalInt(countArgName) != 1 ||
-					c.GlobalInt(parallelArgName) != 1) {
-				return fmt.Errorf(
-					"--%s requires --count 1 --parallel 1",
-					sharedMemoryGuestModuleArgName,
-				)
-			}
-			if c.Bool(sharedMemoryMappingOnlyArgName) ||
-				c.Bool(sharedMemoryGuestInventoryArgName) {
-				return fmt.Errorf(
-					"--%s is incompatible with other shared-memory "+
-						"diagnostic modes",
-					sharedMemoryGuestModuleArgName,
-				)
-			}
-			if _, err := os.Stat(c.String(sharedMemoryGuestModuleArgName)); err != nil {
-				return fmt.Errorf(
-					"inspect shared-memory guest module: %w",
-					err,
-				)
-			}
-		}
-		if c.IsSet(siblingBusGuestModuleArgName) {
-			if (!c.IsSet(sharedMemoryGuestModuleArgName) && unikraft == nil) ||
-				!c.Bool(sharedMemoryTwoUVMArgName) {
-				return fmt.Errorf(
-					"--%s requires --%s and --%s",
-					siblingBusGuestModuleArgName,
-					sharedMemoryGuestModuleArgName,
-					sharedMemoryTwoUVMArgName,
-				)
-			}
-			if _, err := os.Stat(c.String(siblingBusGuestModuleArgName)); err != nil {
-				return fmt.Errorf("inspect sibling-bus guest module: %w", err)
-			}
-		}
-		if c.Bool(siblingGCSRelayArgName) && (!useGCS ||
-			(!siblingInteractive && !(unikraft != nil && c.String(networkBenchmarkScriptArgName) != "")) ||
-			!c.Bool(sharedMemoryTwoUVMArgName) || !c.Bool(siblingStorageRootArgName) ||
-			c.String(siblingBusGuestModuleArgName) == "" ||
-			c.String(siblingOpenShellBundleArgName) != "" ||
-			(c.String(networkBenchmarkScriptArgName) != "" && unikraft == nil) ||
-			c.String(storageBenchmarkScriptArgName) != "") {
-			return fmt.Errorf("--%s requires an interactive sibling-root pair or a Unikraft network benchmark", siblingGCSRelayArgName)
-		}
-		for _, flag := range []struct {
-			name  string
-			count int
-		}{{baselineNICArgName, 1}, {baselinePairArgName, 2}} {
-			if !c.IsSet(flag.name) {
-				continue
-			}
-			if !useGCS || c.GlobalInt(countArgName) != flag.count ||
-				c.GlobalInt(parallelArgName) != flag.count {
-				return fmt.Errorf("--%s requires --gcs --count %d --parallel %d",
-					flag.name, flag.count, flag.count)
-			}
-			if c.IsSet(sharedMemorySizeArgName) || c.IsSet(sharedMemoryNameArgName) ||
-				c.Bool(sharedMemoryTwoUVMArgName) || c.IsSet(execCommandLineArgName) ||
-				c.IsSet(execFileArgName) || (c.IsSet(baselineNICArgName) && c.IsSet(baselinePairArgName)) {
-				return fmt.Errorf("--%s is mutually exclusive with shared memory, the other "+
-					"baseline and --%s/--%s", flag.name, execCommandLineArgName, execFileArgName)
-			}
-			if _, err := os.Stat(c.String(flag.name)); err != nil {
-				return fmt.Errorf("inspect diode_tcpbulk: %w", err)
-			}
-		}
-		if bundle := c.String(siblingOpenShellBundleArgName); bundle != "" {
-			if !siblingInteractive || !c.IsSet(siblingBusGuestModuleArgName) ||
-				!c.Bool(siblingDiodeUplinkArgName) {
-				return fmt.Errorf("--%s requires the interactive sibling pair and diode uplink",
-					siblingOpenShellBundleArgName)
-			}
-			if info, err := os.Stat(bundle); err != nil {
-				return fmt.Errorf("inspect OpenShell bundle: %w", err)
-			} else if !info.Mode().IsRegular() {
-				return fmt.Errorf("OpenShell bundle is not a regular file: %s", bundle)
-			}
-		}
-		if unikraft == nil && c.String(networkBenchmarkScriptArgName) == "" && (c.IsSet(baselineNICArgName) ||
-			(c.Bool(siblingDiodeUplinkArgName) && c.String(siblingOpenShellBundleArgName) == "")) {
-			stop, err := startHostEndpoint()
 			if err != nil {
 				return err
-			}
-			defer stop()
-		}
-		if c.Bool(sharedMemoryMappingOnlyArgName) &&
-			c.Bool(sharedMemoryTwoUVMArgName) {
-			return fmt.Errorf(
-				"--%s and --%s are mutually exclusive",
-				sharedMemoryMappingOnlyArgName,
-				sharedMemoryTwoUVMArgName,
-			)
-		}
-		if c.Bool(sharedMemoryMappingOnlyArgName) {
-			if !c.IsSet(sharedMemorySizeArgName) {
-				return fmt.Errorf(
-					"--%s requires --%s",
-					sharedMemoryMappingOnlyArgName,
-					sharedMemorySizeArgName,
-				)
-			}
-			if c.Duration(sharedMemoryObserveArgName) <= 0 {
-				return fmt.Errorf(
-					"--%s requires a positive --%s",
-					sharedMemoryMappingOnlyArgName,
-					sharedMemoryObserveArgName,
-				)
-			}
-		}
-		if c.Bool(sharedMemoryTwoUVMArgName) {
-			if c.GlobalInt(countArgName) != 2 ||
-				c.GlobalInt(parallelArgName) != 2 {
-				return fmt.Errorf(
-					"--%s requires --count 2 --parallel 2",
-					sharedMemoryTwoUVMArgName,
-				)
-			}
-			if unikraft == nil && !c.IsSet(sharedMemoryGuestModuleArgName) &&
-				c.Duration(sharedMemoryObserveArgName) < 6*time.Second {
-				return fmt.Errorf(
-					"--%s requires --%s of at least 6s",
-					sharedMemoryTwoUVMArgName,
-					sharedMemoryObserveArgName,
-				)
-			}
-		}
-
-		var section *sharedMemorySection
-		var siblingCommunicationGroupID string
-		if c.Bool(sharedMemoryTwoUVMArgName) {
-			groupID, err := guid.NewV4()
-			if err != nil {
-				return fmt.Errorf("create sibling communication group ID: %w", err)
-			}
-			siblingCommunicationGroupID = groupID.String()
-			logrus.WithField("group-id", siblingCommunicationGroupID).
-				Info("created sibling communication group")
-		}
-
-		if c.IsSet(sharedMemoryNameArgName) || c.IsSet(sharedMemorySizeArgName) {
-			name := c.String(sharedMemoryNameArgName)
-			size := c.Uint64(sharedMemorySizeArgName)
-			if name == "" {
-				name = fmt.Sprintf("hcsshim-uvmboot-shared-%d", os.Getpid())
-			}
-
-			var err error
-			section, err = createSharedMemorySection(name, size)
-			if err != nil {
-				return err
-			}
-			defer func() {
-				if err := section.Close(); err != nil {
-					logrus.WithError(err).Warn("failed to close shared-memory section")
-				}
-			}()
-
-			logrus.WithFields(logrus.Fields{
-				"section":     section.name,
-				"hcs-section": section.hcsName,
-				"size":        section.size,
-				"seed":        "HCSHMEM1-HOST-SEED",
-			}).Info("created shared-memory section")
-		}
-
-		var (
-			firstErr       error
-			errMu          sync.Mutex
-			mappingMu      sync.Mutex
-			mappingAddress = make(map[string]uint64)
-		)
-		var gcsRelay *siblingGCSRelay
-		if c.String(baselineVsockArgName) != "" {
-			benchmarkCtx = context.WithValue(benchmarkCtx, baselineVsockKey{}, &baselineVsockSession{
-				workload: make(chan string, 1), ready: make(chan struct{}),
-			})
-		}
-		if c.Bool(siblingGCSRelayArgName) {
-			gcsRelay = &siblingGCSRelay{diode: make(chan *uvm.UtilityVM, 1)}
-		}
-		// Each worker owns its VM through runLCOW and records its first failure
-		// under errMu. The shared section remains owned by this Action.
-		runMany(c, func(id string) (workerErr error) {
-			ctx := benchmarkCtx
-			defer func() {
-				if workerErr != nil {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = workerErr
-					}
-					errMu.Unlock()
-					if cancelBenchmark != nil {
-						cancelBenchmark()
-					}
-				} else if (unikraft != nil || gcsRelay != nil) && id == "uvmboot-1" {
-					cancelBenchmark()
-				}
-			}()
-
-			if unikraft != nil && id == "uvmboot-0" {
-				cpuGroup, err := cpuGroups.groupForVM(id)
-				if err != nil {
-					return err
-				}
-				return runUnikraftProvider(ctx, c, unikraft, storagePlan, siblingCommunicationGroupID, cpuGroup, section, gcsRelay)
-			}
-			options, err := createLCOWOptions(ctx, c, id)
-			if err != nil {
-				return err
-			}
-			options.CPUGroupID, err = cpuGroups.groupForVM(id)
-			if err != nil {
-				return err
-			}
-			if c.String(baselineVsockArgName) != "" {
-				options.ExtraVSockPorts = append(options.ExtraVSockPorts, 1024)
-			}
-			if options.CPUGroupID != "" {
-				fmt.Printf("cpu group: %s id=%s\n", id, options.CPUGroupID)
-			}
-			if c.Bool(securityHardwareFlag) {
-				defer os.RemoveAll(options.BundleDirectory)
-			}
-			if !useGCS && execCommand != "" {
-				options.ExecCommandLine = execCommand
 			}
 			if section != nil {
-				options.SharedMemoryRegions = []hcsschema.SharedMemoryRegion{
-					{
-						SectionName:     section.hcsName,
-						Length:          int32(section.size),
-						AllowGuestWrite: true,
-					},
-				}
+				endpoint.SharedMemorySectionName = section.hcsName
 			}
-			if siblingCommunicationGroupID != "" {
-				endpoint, err := siblingCommunicationEndpoint(
-					id,
-					siblingCommunicationGroupID,
-				)
-				if err != nil {
-					return err
-				}
-				if section != nil {
-					endpoint.SharedMemorySectionName = section.hcsName
-				}
-				options.SiblingCommunicationEndpoints =
-					[]hcsschema.SiblingCommunicationEndpoint{endpoint}
-			}
+			options.SiblingCommunicationEndpoints =
+				[]hcsschema.SiblingCommunicationEndpoint{endpoint}
+		}
 
-			err = runLCOW(
-				ctx,
-				options,
-				c,
-				storagePlan,
-				unikraft,
-				gcsRelay,
-				execCommand,
-				// In mapping-only mode, require one mapping before publishing
-				// its full native page index under mappingMu. Other modes do
-				// not record observations; errors retain no partial map entry.
-				func(
-					uvmID string,
-					regions []hcsschema.SharedMemoryRegionInfo,
-				) error {
-					if !c.Bool(sharedMemoryMappingOnlyArgName) {
-						return nil
-					}
-					if len(regions) != 1 {
-						return fmt.Errorf(
-							"UVM %s returned %d shared-memory mappings, expected 1",
-							uvmID,
-							len(regions),
-						)
-					}
-					rawAddress := regions[0].GuestPhysicalAddress
-					mappingMu.Lock()
-					mappingAddress[uvmID] = rawAddress
-					mappingMu.Unlock()
+		err = runLCOW(
+			ctx,
+			options,
+			c,
+			storagePlan,
+			unikraft,
+			gcsRelay,
+			stopRequests,
+			controlSession,
+			execCommand,
+			// In mapping-only mode, require one mapping before publishing
+			// its full native page index under mappingMu. Other modes do
+			// not record observations; errors retain no partial map entry.
+			func(
+				uvmID string,
+				regions []hcsschema.SharedMemoryRegionInfo,
+			) error {
+				if !c.SharedMemoryMappingOnly {
 					return nil
-				},
-			)
-			return err
-		})
-
-		if c.Bool(sharedMemoryMappingOnlyArgName) {
-			if firstErr != nil {
-				return firstErr
-			}
-			if len(mappingAddress) != c.GlobalInt(countArgName) {
-				return fmt.Errorf(
-					"received %d shared-memory mappings for %d UVMs",
-					len(mappingAddress),
-					c.GlobalInt(countArgName),
-				)
-			}
-			var (
-				expected     uint64
-				haveExpected bool
-			)
-			for id, address := range mappingAddress {
-				if !haveExpected {
-					expected = address
-					haveExpected = true
-					continue
 				}
-				if address != expected {
+				if len(regions) != 1 {
 					return fmt.Errorf(
-						"UVM %s mapped shared memory at page index %#x, expected %#x",
-						id,
-						address,
-						expected,
+						"UVM %s returned %d shared-memory mappings, expected 1",
+						uvmID,
+						len(regions),
 					)
 				}
-			}
-			byteGPA, err := uvm.SharedMemoryByteGPA(expected, int64(section.size))
-			if err != nil {
-				return fmt.Errorf("convert shared-memory mapping page index %#x length %#x: %w",
-					expected, section.size, err)
-			}
-			logrus.WithFields(logrus.Fields{
-				"byte-gpa":  byteGPA,
-				"raw":       fmt.Sprintf("%#x", expected),
-				"uvm-count": len(mappingAddress),
-			}).Info("verified identical shared-memory mappings")
-		}
+				rawAddress := regions[0].GuestPhysicalAddress
+				mappingMu.Lock()
+				mappingAddress[uvmID] = rawAddress
+				mappingMu.Unlock()
+				return nil
+			},
+		)
+		return err
+	})
 
-		if unikraft != nil || c.Bool(siblingStorageRootArgName) || c.String(storageBenchmarkScriptArgName) != "" {
-			// Root mode uses discovery and storage, not the marker/event proof.
+	if firstErr != nil && c.SiblingBusGuestModule != "" {
+		return firstErr
+	}
+	if c.SharedMemoryMappingOnly {
+		if firstErr != nil {
 			return firstErr
 		}
-
-		markerVerified := false
-		if section != nil {
-			prefixLength := uint64(96)
-			if c.Bool(sharedMemoryMappingOnlyArgName) {
-				// Mapping-only mode intentionally does not access guest pages.
-			} else if c.Bool(sharedMemoryTwoUVMArgName) {
-				prefixLength = 160
-			}
-			prefix, err := section.hexPrefix(prefixLength)
-			if err != nil {
-				return err
-			}
-			logrus.WithField("hex", prefix).Info(
-				"final shared-memory prefix",
+		if len(mappingAddress) != c.Count {
+			return fmt.Errorf(
+				"received %d shared-memory mappings for %d UVMs",
+				len(mappingAddress),
+				c.Count,
 			)
-			if c.Bool(sharedMemoryTwoUVMArgName) &&
-				!c.Bool(sharedMemoryMappingOnlyArgName) {
-				section.printCrashLogs()
+		}
+		var (
+			expected     uint64
+			haveExpected bool
+		)
+		for id, address := range mappingAddress {
+			if !haveExpected {
+				expected = address
+				haveExpected = true
+				continue
 			}
-			if c.Bool(sharedMemoryMappingOnlyArgName) {
-				// Mapping-only mode intentionally does not access guest pages.
-			} else if c.Bool(sharedMemoryTwoUVMArgName) {
-				markers := []struct {
-					offset uint64
-					value  string
-				}{
-					{offset: 64, value: "GUEST-A-READY"},
-					{offset: 96, value: "GUEST-B-SEEN-A"},
-					{offset: 128, value: "GUEST-A-SEEN-B"},
-				}
-				for _, marker := range markers {
-					if err := section.expect(
-						marker.offset,
-						[]byte(marker.value),
-					); err != nil {
-						return err
-					}
-					logrus.WithFields(logrus.Fields{
-						"marker": marker.value,
-						"offset": marker.offset,
-					}).Info("observed guest shared-memory marker")
-				}
-				markerVerified = true
-			} else if c.Duration(sharedMemoryObserveArgName) > 0 ||
-				c.IsSet(sharedMemoryGuestModuleArgName) {
-				const markerOffset = 64
-				marker := []byte("GUEST-WROTE-OK")
-				if err := section.expect(markerOffset, marker); err != nil {
+			if address != expected {
+				return fmt.Errorf(
+					"UVM %s mapped shared memory at page index %#x, expected %#x",
+					id,
+					address,
+					expected,
+				)
+			}
+		}
+		byteGPA, err := uvm.SharedMemoryByteGPA(expected, int64(section.size))
+		if err != nil {
+			return fmt.Errorf("convert shared-memory mapping page index %#x length %#x: %w",
+				expected, section.size, err)
+		}
+		logrus.WithFields(logrus.Fields{
+			"byte-gpa":  byteGPA,
+			"raw":       fmt.Sprintf("%#x", expected),
+			"uvm-count": len(mappingAddress),
+		}).Info("verified identical shared-memory mappings")
+	}
+
+	if unikraft != nil || c.SiblingStorageRoot {
+		// Root mode uses discovery and storage, not the marker/event proof.
+		return firstErr
+	}
+
+	markerVerified := false
+	if section != nil {
+		prefixLength := uint64(96)
+		if c.SharedMemoryMappingOnly {
+			// Mapping-only mode intentionally does not access guest pages.
+		} else if c.SharedMemoryTwoUVM {
+			prefixLength = 160
+		}
+		prefix, err := section.hexPrefix(prefixLength)
+		if err != nil {
+			return err
+		}
+		logrus.WithField("hex", prefix).Info(
+			"final shared-memory prefix",
+		)
+		if c.SharedMemoryTwoUVM &&
+			!c.SharedMemoryMappingOnly {
+			section.printCrashLogs()
+		}
+		if c.SharedMemoryMappingOnly {
+			// Mapping-only mode intentionally does not access guest pages.
+		} else if c.SharedMemoryTwoUVM {
+			markers := []struct {
+				offset uint64
+				value  string
+			}{
+				{offset: 64, value: "GUEST-A-READY"},
+				{offset: 96, value: "GUEST-B-SEEN-A"},
+				{offset: 128, value: "GUEST-A-SEEN-B"},
+			}
+			for _, marker := range markers {
+				if err := section.expect(
+					marker.offset,
+					[]byte(marker.value),
+				); err != nil {
 					return err
 				}
 				logrus.WithFields(logrus.Fields{
-					"marker": string(marker),
-					"offset": markerOffset,
+					"marker": marker.value,
+					"offset": marker.offset,
 				}).Info("observed guest shared-memory marker")
-				markerVerified = true
 			}
+			markerVerified = true
+		} else if c.SharedMemoryObserve > 0 ||
+			c.isSet(sharedMemoryGuestModuleArgName) {
+			const markerOffset = 64
+			marker := []byte("GUEST-WROTE-OK")
+			if err := section.expect(markerOffset, marker); err != nil {
+				return err
+			}
+			logrus.WithFields(logrus.Fields{
+				"marker": string(marker),
+				"offset": markerOffset,
+			}).Info("observed guest shared-memory marker")
+			markerVerified = true
 		}
-		return lcowLifecycleResult(firstErr, section != nil, markerVerified,
-			c.String(networkBenchmarkScriptArgName) != "" ||
-				c.String(siblingBusGuestModuleArgName) != "")
-	},
+	}
+	return lcowLifecycleResult(firstErr, section != nil, markerVerified,
+		c.RequireGuestSuccess || c.SiblingBusGuestModule != "")
+}
+
+func runLCOWWorkers(c *launchOptions, ctx context.Context, cancel context.CancelCauseFunc,
+	workloadOwnsLifetime bool, run func(context.Context, string) error,
+) error {
+	var firstErr error
+	var mu sync.Mutex
+	runVMWorkers(c.Count, c.Parallel, c.Measure, func(id string) error {
+		err := run(ctx, id)
+		if err != nil {
+			mu.Lock()
+			if firstErr == nil {
+				firstErr = err
+			}
+			mu.Unlock()
+			if cancel != nil {
+				cancel(err)
+			}
+		} else if workloadOwnsLifetime && id == "uvmboot-1" && cancel != nil {
+			cancel(nil)
+		}
+		return err
+	})
+	cause := context.Cause(ctx)
+	if cause != nil && cause != context.Canceled && !errors.Is(firstErr, cause) { //nolint:errorlint // Wrapped cancellation remains a failure, unlike the exact shutdown sentinel.
+		firstErr = errors.Join(firstErr, cause)
+	}
+	return firstErr
+}
+
+func cleanupLCOWResources(release func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return release(ctx)
 }
 
 func lcowLifecycleResult(err error, sharedMemory, markerVerified, requireGuestSuccess bool) error {
@@ -941,19 +896,19 @@ func lcowLifecycleResult(err error, sharedMemory, markerVerified, requireGuestSu
 	return err
 }
 
-func loadExecCommand(c *cli.Context) (string, error) {
-	if c.IsSet(execCommandLineArgName) && c.IsSet(execFileArgName) {
+func loadExecCommand(c *launchOptions) (string, error) {
+	if c.isSet(execCommandLineArgName) && c.isSet(execFileArgName) {
 		return "", fmt.Errorf(
 			"--%s and --%s are mutually exclusive",
 			execCommandLineArgName,
 			execFileArgName,
 		)
 	}
-	if !c.IsSet(execFileArgName) {
-		return c.String(execCommandLineArgName), nil
+	if !c.isSet(execFileArgName) {
+		return c.ExecCommandLine, nil
 	}
 
-	path := c.String(execFileArgName)
+	path := c.ExecFile
 	command, err := os.ReadFile(path)
 	if err != nil {
 		return "", fmt.Errorf("read UVM command file %q: %w", path, err)
@@ -969,18 +924,14 @@ func init() {
 		`-root-fs-type vhd -shared-memory-size 1048576 -exec "sleep 300"`
 }
 
-// createLCOWOptions translates CLI settings into caller-owned Linux options,
-// including an owned temporary SNP bundle directory when hardware mode is set.
-// The caller removes that directory only after VM ownership drains. Errors
-// return no usable options. Protected mode defers directory allocation to its
-// pair owner until both options have passed preflight, and omits the ordinary
-// diagnostic role; native discovery supplies its guest transport identity.
-// Callers serialize CLI access; this function does not create/start a VM.
-func createLCOWOptions(ctx context.Context, c *cli.Context, id string) (*uvm.OptionsLCOW, error) {
+// createLCOWOptions translates typed inputs without acquiring resources.
+// The launch owner allocates any SNP bundle only after preflight. Protected
+// startup omits the ordinary diagnostic role; native discovery supplies it.
+func createLCOWOptions(ctx context.Context, c *launchOptions, id string) (*uvm.OptionsLCOW, error) {
 	opt, err := oci.SpecToUVMCreateOpts(ctx,
 		&specs.Spec{
 			Linux:       &specs.Linux{},
-			Annotations: parseAnnotations(ctx, c, annotationsArgName),
+			Annotations: parseAnnotationValues(ctx, c.Annotations, annotationsArgName),
 		},
 		id, "",
 	)
@@ -992,37 +943,37 @@ func createLCOWOptions(ctx context.Context, c *cli.Context, id string) (*uvm.Opt
 		return nil, fmt.Errorf("unexpect uVM create options type: %T", opt)
 	}
 
-	if err := setGlobalOptions(c, options.Options); err != nil {
+	if err := applyLaunchVMOptions(c, options.Options); err != nil {
 		return nil, err
 	}
 	options.ConsolePipe = fmt.Sprintf(`\\.\pipe\uvmpipe-%s`, id)
-	if !useGCS && c.Duration(sharedMemoryObserveArgName) > 0 {
+	if !c.GCS && c.SharedMemoryObserve > 0 {
 		options.ConsolePipe = ""
 	}
 
 	// boot
-	if c.IsSet(bootFilesPathArgName) {
-		options.UpdateBootFilesPath(ctx, c.String(bootFilesPathArgName))
+	if c.isSet(bootFilesPathArgName) {
+		options.UpdateBootFilesPath(ctx, c.BootFilesPath)
 	}
 
 	// kernel
-	if c.IsSet(kernelDirectArgName) {
-		options.KernelDirect = c.Bool(kernelDirectArgName)
+	if c.isSet(kernelDirectArgName) {
+		options.KernelDirect = c.KernelDirect
 	}
-	if c.IsSet(kernelFileArgName) {
-		switch strings.ToLower(c.String(kernelFileArgName)) {
+	if c.isSet(kernelFileArgName) {
+		switch strings.ToLower(c.KernelFile) {
 		case vmutils.KernelFile:
 			options.KernelFile = vmutils.KernelFile
 		case vmutils.UncompressedKernelFile:
 			options.KernelFile = vmutils.UncompressedKernelFile
 		default:
-			return nil, unrecognizedError(c.String(kernelFileArgName), kernelFileArgName)
+			return nil, unrecognizedError(c.KernelFile, kernelFileArgName)
 		}
 	}
-	if c.IsSet(kernelArgsArgName) {
-		options.KernelBootOptions = c.String(kernelArgsArgName)
+	if c.isSet(kernelArgsArgName) {
+		options.KernelBootOptions = c.KernelArgs
 	}
-	if c.Bool(sharedMemoryTwoUVMArgName) && !c.Bool(protectedSharedMemoryArgName) {
+	if c.SharedMemoryTwoUVM && !c.ProtectedSharedMemory {
 		role, err := sharedMemoryProofRole(id)
 		if err != nil {
 			return nil, err
@@ -1033,8 +984,8 @@ func createLCOWOptions(ctx context.Context, c *cli.Context, id string) (*uvm.Opt
 	}
 
 	// rootfs
-	if c.IsSet(rootFSTypeArgName) {
-		switch strings.ToLower(c.String(rootFSTypeArgName)) {
+	if c.isSet(rootFSTypeArgName) {
+		switch strings.ToLower(c.RootFSType) {
 		case "initrd":
 			options.RootFSFile = vmutils.InitrdFile
 			options.PreferredRootFSType = uvm.PreferredRootFSTypeInitRd
@@ -1045,17 +996,17 @@ func createLCOWOptions(ctx context.Context, c *cli.Context, id string) (*uvm.Opt
 			options.RootFSFile = ""
 			options.PreferredRootFSType = uvm.PreferredRootFSTypeNA
 		default:
-			return nil, unrecognizedError(c.String(rootFSTypeArgName), rootFSTypeArgName)
+			return nil, unrecognizedError(c.RootFSType, rootFSTypeArgName)
 		}
 	}
 
-	if c.IsSet(vpMemMaxCountArgName) {
-		options.VPMemDeviceCount = uint32(c.Uint(vpMemMaxCountArgName))
+	if c.isSet(vpMemMaxCountArgName) {
+		options.VPMemDeviceCount = uint32(c.VpMemMaxCount)
 	}
-	if c.IsSet(vpMemMaxSizeArgName) {
-		options.VPMemSizeBytes = c.Uint64(vpMemMaxSizeArgName) * memory.MiB // convert from MB to bytes
+	if c.isSet(vpMemMaxSizeArgName) {
+		options.VPMemSizeBytes = c.VpMemMaxSize * memory.MiB // convert from MB to bytes
 	}
-	if size := c.Uint64(sharedMemorySizeArgName); size > math.MaxInt32 {
+	if size := c.SharedMemorySize; size > math.MaxInt32 {
 		return nil, fmt.Errorf(
 			"shared-memory size %d exceeds HCS schema limit %d",
 			size,
@@ -1064,19 +1015,19 @@ func createLCOWOptions(ctx context.Context, c *cli.Context, id string) (*uvm.Opt
 	}
 
 	// GCS
-	options.UseGuestConnection = useGCS
-	if !useGCS {
-		if c.IsSet(execCommandLineArgName) {
-			options.ExecCommandLine = c.String(execCommandLineArgName)
+	options.UseGuestConnection = c.GCS
+	if !c.GCS {
+		if c.isSet(execCommandLineArgName) {
+			options.ExecCommandLine = c.ExecCommandLine
 		}
-		if c.IsSet(forwardStdoutArgName) {
-			options.ForwardStdout = c.Bool(forwardStdoutArgName)
+		if c.isSet(forwardStdoutArgName) {
+			options.ForwardStdout = c.ForwardStdout
 		}
-		if c.IsSet(forwardStderrArgName) {
-			options.ForwardStderr = c.Bool(forwardStderrArgName)
+		if c.isSet(forwardStderrArgName) {
+			options.ForwardStderr = c.ForwardStderr
 		}
-		if c.IsSet(outputHandlingArgName) {
-			switch strings.ToLower(c.String(outputHandlingArgName)) {
+		if c.isSet(outputHandlingArgName) {
+			switch strings.ToLower(c.OutputHandling) {
 			case "stdout":
 				options.OutputHandlerCreator = func(string) vmutils.OutputHandler {
 					return func(r io.Reader) {
@@ -1084,45 +1035,38 @@ func createLCOWOptions(ctx context.Context, c *cli.Context, id string) (*uvm.Opt
 					}
 				}
 			default:
-				return nil, unrecognizedError(c.String(outputHandlingArgName), outputHandlingArgName)
+				return nil, unrecognizedError(c.OutputHandling, outputHandlingArgName)
 			}
 		}
 	}
-	if c.IsSet(consolePipeArgName) {
-		options.ConsolePipe = c.String(consolePipeArgName)
+	if c.isSet(consolePipeArgName) {
+		options.ConsolePipe = c.ConsolePipe
 	}
 
 	// general settings
-	if lcowDisableTimeSync {
+	if c.DisableTimeSync {
 		options.DisableTimeSyncService = true
 	}
 
 	// empty policy string defaults to open door
-	if c.IsSet(securityPolicyArgName) {
-		options.SecurityPolicy = c.String(securityPolicyArgName)
+	if c.isSet(securityPolicyArgName) {
+		options.SecurityPolicy = c.SecurityPolicy
 	}
-	if c.IsSet(securityPolicyEnforcerArgName) {
-		options.SecurityPolicyEnforcer = c.String(securityPolicyEnforcerArgName)
+	if c.isSet(securityPolicyEnforcerArgName) {
+		options.SecurityPolicyEnforcer = c.SecurityEnforcer
 	}
-	if c.IsSet(securityHardwareFlag) {
-		options.GuestStateFilePath = networkBenchmarkGuestStateFile(c, id)
+	if c.isSet(securityHardwareFlag) {
+		options.GuestStateFilePath = vmutils.DefaultGuestStateFile
 		hclEnabled := false
 		options.HclEnabled = &hclEnabled
 		options.SecurityPolicyEnabled = true
-		if !c.Bool(protectedSharedMemoryArgName) {
-			bundleDirectory, err := newLCOWBundleDirectory(id)
-			if err != nil {
-				return nil, err
-			}
-			options.BundleDirectory = bundleDirectory
-		}
 		options.AllowOvercommit = false
 
-		if !c.IsSet(noVerityBoot) {
+		if !c.isSet(noVerityBoot) {
 			options.DmVerityRootFsVhd = vmutils.DefaultDmVerityRootfsVhd
 			options.DmVerityMode = true
 		}
-		if c.Bool(siblingStorageRootArgName) && id == "uvmboot-1" {
+		if c.SiblingStorageRoot && id == "uvmboot-1" {
 			options.SiblingRoot = true
 			options.GuestStateFilePath = siblingStorageRootVMGS
 		}
@@ -1145,7 +1089,10 @@ func newLCOWBundleDirectory(id string) (string, error) {
 
 // parseAnnotations parses the annotations from the [cli.StringSliceFlag] specified by `name`.
 func parseAnnotations(ctx context.Context, c *cli.Context, name string) map[string]string {
-	ss := c.StringSlice(name)
+	return parseAnnotationValues(ctx, c.StringSlice(name), name)
+}
+
+func parseAnnotationValues(ctx context.Context, ss []string, name string) map[string]string {
 	annots := map[string]string{}
 
 	for _, s := range ss {
@@ -1184,22 +1131,24 @@ func parseAnnotations(ctx context.Context, c *cli.Context, name string) map[stri
 func runLCOW(
 	ctx context.Context,
 	options *uvm.OptionsLCOW,
-	c *cli.Context,
+	c *launchOptions,
 	storagePlan *siblingStoragePlan,
 	unikraft *unikraftConfig,
 	gcsRelay *siblingGCSRelay,
+	stopRequests <-chan struct{},
+	controlSession *sibling.ControlSession,
 	execCommand string,
 	mappingObserver func(
 		string,
 		[]hcsschema.SharedMemoryRegionInfo,
 	) error,
 ) (resultErr error) {
+	requestedCommand := execCommand
 	var diodeTiming *linuxDiodeBootTiming
 	if siblingInteractive && unikraft == nil && options.UseGuestConnection &&
-		c.Bool(sharedMemoryTwoUVMArgName) && c.Bool(siblingDiodeUplinkArgName) &&
-		c.String(siblingBusGuestModuleArgName) != "" &&
-		c.String(siblingOpenShellBundleArgName) == "" &&
-		c.String(networkBenchmarkScriptArgName) == "" && c.String(storageBenchmarkScriptArgName) == "" {
+		c.SharedMemoryTwoUVM && c.SiblingDiodeUplink &&
+		c.SiblingBusGuestModule != "" &&
+		!c.SiblingVsockOnly {
 		role, err := sharedMemoryProofRole(options.ID)
 		if err != nil {
 			return err
@@ -1219,19 +1168,12 @@ func runLCOW(
 		diodeTiming.createStarted = createStarted
 		diodeTiming.createElapsed = time.Since(createStarted)
 	}
-	var storageReleases []func(context.Context) error
 	defer func() {
-		if c.String(storageBenchmarkScriptArgName) != "" {
-			resultErr = errors.Join(resultErr, closeStorageBenchmark(ctx, vm.CloseCtx, storageReleases))
-			return
-		}
-		if c.String(networkBenchmarkScriptArgName) == "" && c.String(unikraftPackageArgName) == "" && gcsRelay == nil {
+		if !siblingInteractive && c.UnikraftPackage == "" && gcsRelay == nil {
 			_ = vm.CloseCtx(ctx)
 			return
 		}
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := vm.CloseCtx(cleanupCtx); err != nil {
+		if err := cleanupLCOWResources(vm.CloseCtx); err != nil {
 			resultErr = errors.Join(resultErr, fmt.Errorf("close UVM %s: %w", vm.ID(), err))
 		}
 	}()
@@ -1270,36 +1212,12 @@ func runLCOW(
 			return fmt.Errorf("write Linux diode GCS timing: %w", err)
 		}
 	}
-	var stopSampling func() error
-	if c.String(networkBenchmarkScriptArgName) != "" {
-		if uint64(vm.ProcessorCount()) != requestedVMProcessors(c, vm.ID()) {
-			return fmt.Errorf("network benchmark requested %d VPs, HCS assigned %d", requestedVMProcessors(c, vm.ID()), vm.ProcessorCount())
-		}
-		sampleCPU, err := networkBenchmarkCPUEnabled(c)
-		if err != nil {
-			return err
-		}
-		if sampleCPU {
-			stopSampling = sampleNetworkBenchmarkCPU(ctx, vm)
-			defer func() {
-				resultErr = errors.Join(resultErr, stopSampling())
-			}()
-		}
-		if err := shareNetworkBenchmark(ctx, c, vm); err != nil {
-			return err
-		}
-	}
-	if c.String(storageBenchmarkScriptArgName) != "" {
-		if uint64(vm.ProcessorCount()) != requestedVMProcessors(c, vm.ID()) {
-			return fmt.Errorf("storage benchmark requested %d VPs, HCS assigned %d", requestedVMProcessors(c, vm.ID()), vm.ProcessorCount())
-		}
-	}
 
 	if len(options.SharedMemoryRegions) > 0 {
 		regions, err := vm.SharedMemoryRegions(ctx)
 		phase := "after start"
 		if err != nil {
-			if c.Bool(sharedMemoryGuestInventoryArgName) {
+			if c.SharedMemoryGuestInventory {
 				logrus.WithError(err).Warn(
 					"continuing guest inventory without an HCS " +
 						"shared-memory GPA",
@@ -1323,7 +1241,7 @@ func runLCOW(
 			}
 		}
 		if len(regions) == 0 &&
-			!c.Bool(sharedMemoryGuestInventoryArgName) {
+			!c.SharedMemoryGuestInventory {
 			return fmt.Errorf("HCS returned no shared-memory region information")
 		}
 
@@ -1340,7 +1258,7 @@ func runLCOW(
 		}
 	}
 
-	if err := mountSCSI(ctx, c, vm); err != nil {
+	if err := mountSCSIEntries(ctx, c.SCSIMounts, vm); err != nil {
 		return err
 	}
 
@@ -1351,13 +1269,9 @@ func runLCOW(
 	if err != nil {
 		return err
 	}
-	if c.String(storageBenchmarkScriptArgName) != "" {
-		storageReleases = append(storageReleases, backends.close)
-	} else {
-		defer func() {
-			resultErr = errors.Join(resultErr, backends.close(ctx))
-		}()
-	}
+	defer func() {
+		resultErr = errors.Join(resultErr, cleanupLCOWResources(backends.close))
+	}()
 	for _, report := range backends.reports {
 		data, err := json.Marshal(report)
 		if err != nil {
@@ -1369,28 +1283,12 @@ func runLCOW(
 	}
 
 	storageBootstrap := ""
-	if err := shareFiles(ctx, c, vm); err != nil {
+	if err := shareFileEntriesLCOW(ctx, c.Shares, vm); err != nil {
 		return err
 	}
 
-	if c.String(storageBenchmarkScriptArgName) != "" {
-		eventArgs := ""
-		if len(options.SiblingCommunicationEndpoints) == 1 {
-			route, err := waitForSiblingCommunicationRoute(ctx, vm, options.SiblingCommunicationEndpoints[0])
-			if err != nil {
-				return err
-			}
-			eventArgs = siblingEventModuleArgs(route)
-		}
-		command, release, err := prepareStorageBenchmark(ctx, c, vm, storagePlan,
-			backends.reports, len(mappedRegions), eventArgs)
-		if err != nil {
-			return err
-		}
-		storageReleases = append(storageReleases, release)
-		execCommand = command
-	} else if c.String(unikraftPackageArgName) != "" {
-		module := c.String(siblingBusGuestModuleArgName)
+	if c.UnikraftPackage != "" {
+		module := c.SiblingBusGuestModule
 		if err := vm.Share(ctx, module, "/run/sibling-bus-module", true); err != nil {
 			return err
 		}
@@ -1400,25 +1298,12 @@ func runLCOW(
 				return err
 			}
 		}
-		if c.String(networkBenchmarkScriptArgName) != "" {
-			iperfPath := filepath.Join(filepath.Dir(module), iperfGuestName)
-			if err := vm.Share(ctx, iperfPath, iperfGuestShare, true); err != nil {
-				return fmt.Errorf("share %s: %w", iperfGuestName, err)
-			}
-			controllerPath := filepath.Join(filepath.Dir(module), "diode-controller")
-			if err := vm.Share(ctx, controllerPath, "/run/diode-controller", true); err != nil {
-				return fmt.Errorf("share benchmark diagnostics: %w", err)
-			}
-			execCommand = iperfStage + "set -eu; " +
-				`ping -c 3 -W 3 ` + unikraft.Network.Provider.String() + `; ` +
-				networkBenchmarkClient(c, "workload")
-		}
 		execCommand, err = unikraftWorkloadCommand("/run/sibling-bus-module/"+filepath.Base(module),
 			unikraft, storagePlan, execCommand)
 		if err != nil {
 			return err
 		}
-	} else if modulePath := c.String(sharedMemoryGuestModuleArgName); modulePath != "" {
+	} else if modulePath := c.SharedMemoryGuestModule; modulePath != "" {
 		const guestModuleRoot = "/run/hcs-shmem-diag-module"
 
 		if err := vm.Share(ctx, modulePath, guestModuleRoot, true); err != nil {
@@ -1432,7 +1317,7 @@ func runLCOW(
 		}
 		guestModulePath := guestModuleRoot + "/" + filepath.Base(modulePath)
 		role := "single"
-		if c.Bool(sharedMemoryTwoUVMArgName) {
+		if c.SharedMemoryTwoUVM {
 			role, err = sharedMemoryProofRole(vm.ID())
 			if err != nil {
 				return err
@@ -1460,7 +1345,7 @@ func runLCOW(
 		if err != nil {
 			return err
 		}
-		if c.Bool(siblingStorageRootArgName) {
+		if c.SiblingStorageRoot {
 			// The diagnostic consumes the transport's event bit. Never run
 			// marker/event proofs while the same route carries root I/O.
 			execCommand = "set -eu; echo 'diode_storage: discovery bootstrap; shared-memory diagnostic disabled'"
@@ -1468,10 +1353,10 @@ func runLCOW(
 				execCommand += "; dmesg | grep -F 'hv_storvsc: pre-root sibling LUN 0 ready' || exit 1"
 			}
 		}
-		if busModulePath := c.String(siblingBusGuestModuleArgName); busModulePath != "" {
+		if busModulePath := c.SiblingBusGuestModule; busModulePath != "" {
 			const busModuleRoot = "/run/sibling-bus-module"
 			metadataStage := ""
-			if c.Bool(siblingInteractiveArgName) && c.String(siblingOpenShellBundleArgName) == "" {
+			if c.SiblingInteractive {
 				stage, err := stagePageMetadata(ctx, c, vm, role)
 				if err != nil {
 					return err
@@ -1482,13 +1367,10 @@ func runLCOW(
 			if err := vm.Share(ctx, busModulePath, busModuleRoot, true); err != nil {
 				return fmt.Errorf("share sibling-bus module: %w", err)
 			}
-			if bundle := c.String(siblingOpenShellBundleArgName); bundle != "" {
-				if err := vm.Share(ctx, bundle, "/run/openshell-bundle", true); err != nil {
-					return fmt.Errorf("share OpenShell bundle: %w", err)
-				}
+			if c.SiblingVsockOnly {
 				var uplink *diodeUplink
 				var dns []string
-				if role == diodeRole {
+				if role == diodeRole && c.SiblingDiodeUplink {
 					var cleanup func()
 					uplink, cleanup, err = attachDiodeUplink(ctx, vm)
 					if err != nil {
@@ -1497,16 +1379,16 @@ func runLCOW(
 					defer cleanup()
 					dns, err = hostDNSServers()
 					if err != nil {
-						return fmt.Errorf("OpenShell diode DNS: %w", err)
+						return fmt.Errorf("sibling uplink DNS: %w", err)
 					}
 				}
-				openShellCommand, commandErr := siblingOpenShellGuestCommand(
+				vsockCommand, commandErr := siblingVsockGuestCommand(
 					busModuleRoot+"/"+filepath.Base(busModulePath),
-					"/run/openshell-bundle/"+filepath.Base(bundle), role, uplink, dns)
+					role, uplink, dns)
 				if commandErr != nil {
 					return commandErr
 				}
-				execCommand += "; " + openShellCommand
+				execCommand += "; " + vsockCommand
 			} else {
 				// Plan9 file shares expose only the named file, so the role's
 				// net module (next to sibling_bus.ko on the host) is shared too.
@@ -1551,7 +1433,7 @@ func runLCOW(
 				if err := vm.Share(ctx, iperfPath, iperfGuestShare, true); err != nil {
 					return fmt.Errorf("share %s: %w", iperfGuestName, err)
 				}
-				egress := c.Bool(siblingDiodeUplinkArgName)
+				egress := c.SiblingDiodeUplink
 				netCfg, err := siblingNetConfigFor(role, egress)
 				if err != nil {
 					return err
@@ -1571,58 +1453,50 @@ func runLCOW(
 					}
 					defer cleanup()
 				}
-				if c.String(networkBenchmarkScriptArgName) != "" {
-					execCommand += "; " + networkBenchmarkSiblingCommand(c,
-						busModuleRoot+"/"+filepath.Base(busModulePath),
-						netModuleGuestPath, role, netCfg, uplink)
+				execCommand += "; " + siblingBusGuestModuleCommand(
+					busModuleRoot+"/"+filepath.Base(busModulePath),
+					netModuleGuestPath,
+					role,
+					netCfg,
+					uplink,
+				)
+			}
+			if metadataStage != "" {
+				execCommand += "\n" + metadataStage
+			}
+			if storagePlan != nil {
+				storageModulePath := ""
+				if role == diodeRole {
+					storageModulePath = "/run/diode-storage-module/diode_storvsp.ko"
+					hostModulePath := filepath.Join(filepath.Dir(busModulePath), "diode_storvsp.ko")
+					if err := vm.Share(ctx, hostModulePath, "/run/diode-storage-module", true); err != nil {
+						return fmt.Errorf("share diode storage provider: %w", err)
+					}
 				} else {
-					execCommand += "; " + siblingBusGuestModuleCommand(
-						busModuleRoot+"/"+filepath.Base(busModulePath),
-						netModuleGuestPath,
-						role,
-						netCfg,
-						uplink,
-					)
-				}
-				execCommand += "; " + metadataStage
-				if storagePlan != nil {
-					storageModulePath := ""
-					if role == diodeRole {
-						storageModulePath = "/run/diode-storage-module/diode_storvsp.ko"
-						hostModulePath := filepath.Join(filepath.Dir(busModulePath), "diode_storvsp.ko")
-						if err := vm.Share(ctx, hostModulePath, "/run/diode-storage-module", true); err != nil {
-							return fmt.Errorf("share diode storage provider: %w", err)
-						}
-					} else {
-						hostTestPath := filepath.Join(filepath.Dir(busModulePath), "diode_storage_test")
-						if err := vm.Share(ctx, hostTestPath, "/run/diode-storage-test", true); err != nil {
-							return fmt.Errorf("share disposable storage test: %w", err)
-						}
-					}
-					storageCommand, err := siblingStorageGuestCommand(storageModulePath, role, storagePlan, backends.reports, false)
-					if err != nil {
-						return err
-					}
-					if role == diodeRole && c.Bool(siblingStorageRootArgName) {
-						storageBootstrap = siblingBusLoadCommand(
-							busModuleRoot+"/"+filepath.Base(busModulePath)) +
-							storageCommand + "; "
-					} else {
-						execCommand += "; " + storageCommand
+					hostTestPath := filepath.Join(filepath.Dir(busModulePath), "diode_storage_test")
+					if err := vm.Share(ctx, hostTestPath, "/run/diode-storage-test", true); err != nil {
+						return fmt.Errorf("share disposable storage test: %w", err)
 					}
 				}
+				storageCommand, err := siblingStorageGuestCommand(storageModulePath, role, storagePlan, backends.reports, false)
+				if err != nil {
+					return err
+				}
+				if role == diodeRole && c.SiblingStorageRoot {
+					storageBootstrap = siblingBusLoadCommand(
+						busModuleRoot+"/"+filepath.Base(busModulePath)) +
+						storageCommand + "; "
+				} else {
+					execCommand += "\n" + storageCommand
+				}
+			}
+			if c.SiblingVsockOnly && requestedCommand != "" {
+				execCommand += "\n" + requestedCommand
 			}
 		}
 	}
 
-	if c.String(baselineVsockArgName) != "" {
-		command, cleanup, err := prepareBaselineVsock(ctx, c, vm)
-		if err != nil {
-			return err
-		}
-		defer func() { resultErr = errors.Join(resultErr, cleanup()) }()
-		execCommand = command
-	} else if c.IsSet(baselineNICArgName) || c.IsSet(baselinePairArgName) {
+	if c.isSet(baselineNICArgName) || c.isSet(baselinePairArgName) {
 		cmd, cleanup, err := baselineCommand(ctx, c, vm)
 		if err != nil {
 			return err
@@ -1631,15 +1505,15 @@ func runLCOW(
 		execCommand = cmd
 	}
 
-	if err := mountVPMem(ctx, c, vm); err != nil {
+	if err := mountVPMemEntries(ctx, c.VPMemMounts, vm); err != nil {
 		return err
 	}
 
-	if c.Bool(sharedMemoryMappingOnlyArgName) {
+	if c.SharedMemoryMappingOnly {
 		return observeLCOW(
 			ctx,
 			vm,
-			c.Duration(sharedMemoryObserveArgName),
+			c.SharedMemoryObserve,
 		)
 	}
 
@@ -1654,23 +1528,14 @@ func runLCOW(
 		if err := execViaGCSWithOutput(ctx, vm, c, storageBootstrap+execCommand, output); err != nil {
 			return err
 		}
-		if stopSampling != nil {
-			if err := stopSampling(); err != nil {
-				return err
-			}
-		}
 		if siblingInteractive {
 			role, err := sharedMemoryProofRole(vm.ID())
 			if err != nil {
 				return err
 			}
-			if err := serveSiblingShells(ctx, vm, role, unikraft == nil); err != nil {
+			if err := serveSiblingShells(ctx, vm, role, stopRequests, controlSession); err != nil {
 				return err
 			}
-		}
-		if c.String(storageBenchmarkScriptArgName) != "" {
-			// Disk release needs live GCS; ordered cleanup shuts the VM down last.
-			return nil
 		}
 		_ = vm.Terminate(ctx)
 		_ = vm.WaitCtx(ctx)
@@ -1678,7 +1543,7 @@ func runLCOW(
 		return vm.ExitError()
 	}
 
-	if duration := c.Duration(sharedMemoryObserveArgName); duration > 0 {
+	if duration := c.SharedMemoryObserve; duration > 0 {
 		return observeLCOW(ctx, vm, duration)
 	}
 
@@ -2208,7 +2073,7 @@ func observeLCOW(
 func execViaGCS(
 	ctx context.Context,
 	vm *uvm.UtilityVM,
-	cCtx *cli.Context,
+	cCtx *launchOptions,
 	execCommand string,
 ) error {
 	return execViaGCSWithOutput(ctx, vm, cCtx, execCommand, os.Stdout)
@@ -2217,13 +2082,13 @@ func execViaGCS(
 func execViaGCSWithOutput(
 	ctx context.Context,
 	vm *uvm.UtilityVM,
-	cCtx *cli.Context,
+	cCtx *launchOptions,
 	execCommand string,
 	output io.Writer,
 ) error {
 	c := cmd.CommandContext(ctx, vm, "sh", "-c", execCommand)
 	c.Log = log.L.Dup()
-	if lcowUseTerminal {
+	if cCtx.TTY {
 		c.Spec.Terminal = true
 		c.Stdin = os.Stdin
 		c.Stdout = output
@@ -2246,11 +2111,11 @@ func execViaGCSWithOutput(
 				_ = con.Reset()
 			}()
 		}
-	} else if cCtx.String(outputHandlingArgName) == "stdout" {
-		if cCtx.Bool(forwardStdoutArgName) {
+	} else if cCtx.OutputHandling == "stdout" {
+		if cCtx.ForwardStdout {
 			c.Stdout = output
 		}
-		if cCtx.Bool(forwardStderrArgName) {
+		if cCtx.ForwardStderr {
 			c.Stderr = os.Stdout // match non-GCS behavior and forward to stdout
 		}
 	}

@@ -1207,7 +1207,7 @@ func (p *protectedPair) completeHandoff(ctx context.Context) error {
 	if err := p.configure(ctx); err != nil {
 		return err
 	}
-	shells, err := startPairShells(p.pair)
+	shells, err := startPairShells(p.pair, p.config.directory)
 	if err != nil {
 		return err
 	}
@@ -1452,6 +1452,9 @@ func (p *protectedPair) cleanup() {
 	// participants and backing are decided, with nativeMu no longer held.
 	if p.pair.interactiveCloser != nil {
 		result = errors.Join(result, p.pair.interactiveCloser.Close())
+	}
+	if p.pair.controlSession != nil {
+		result = errors.Join(result, p.pair.controlSession.Close())
 	}
 	if p.timesync != nil {
 		result = errors.Join(result, p.timesync.join())
