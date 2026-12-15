@@ -261,11 +261,36 @@ func (m *ProtectedBacking) ObserveFailedStartup(info *hcsschema.ProtectedSharedR
 	if err := uvm.ValidateProtectedSharedOperationResultStructure(info, m.lease, m.pages); err != nil {
 		return err
 	}
+	if info.Version != 2 {
+		return errors.New("legacy startup requires a v2 protected receipt")
+	}
 	if info.InitializedPages < m.initialized {
 		return errors.New("protected initialization history decreased")
 	}
 	m.lease, m.initialized = info.LeaseId, info.InitializedPages
 	return nil
+}
+
+// observePairedStartup retains a structurally valid startup prefix even when
+// Install or sealing failed. It never clears uncertainty or grants release.
+func (m *ProtectedBacking) observePairedStartup(r hcsschema.SharedMemoryRegion, info *hcsschema.ProtectedSharedRegionInfo, failed bool) error {
+	if r.ProtectedSharedLeaseId == 0 {
+		r.ProtectedSharedLeaseId = m.lease
+	}
+	if err := uvm.ValidateProtectedSharedRegionResult(info, r); err != nil {
+		return err
+	}
+	if info.Version != 3 || info.InitializedPages < m.initialized || *info.StartupSealedPages < m.sealed {
+		return errors.New("stale paired receipt or decreasing protected startup history")
+	}
+	m.lease, m.initialized, m.sealed = info.LeaseId, info.InitializedPages, *info.StartupSealedPages
+	if failed {
+		return nil
+	}
+	if m.unknown {
+		return errors.New("prior protected startup uncertainty cannot be cleared")
+	}
+	return uvm.ValidatePairedProtectedStartupResult(info, r)
 }
 
 // Diagnostics returns copied history for the serial owner's existing logs.

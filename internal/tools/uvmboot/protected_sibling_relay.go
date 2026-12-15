@@ -93,7 +93,8 @@ func (d *protectedSiblingDependencies) attachRoot(ctx context.Context, disk sibl
 // The fresh directory is claimed exclusively in the guest; collisions fail
 // without deleting unknown ready/log state. Discovery may await peer native
 // startup after GCS process creation; no workload GCS or IP setup is involved.
-func protectedSiblingRelayCommands(run, busModule, storageModule string,
+// The loaded timesync device serves the separate foreground time relay.
+func protectedSiblingRelayCommands(run, busModule, storageModule, timesyncModule string,
 	plan *siblingStoragePlan, reports []siblingStorageBackendReport) (command, ready string, err error) {
 	if plan == nil || len(plan.Disks) != 1 || len(reports) != 1 {
 		return "", "", errors.New("protected relay requires one attached workload root")
@@ -102,8 +103,8 @@ func protectedSiblingRelayCommands(run, busModule, storageModule string,
 	if disk.ID != "workload-root" || disk.Role != "root" || disk.Access != "read-only" ||
 		disk.Removable || disk.ExportLUN == nil || *disk.ExportLUN != 0 ||
 		report.DiskID != disk.ID || report.Role != disk.Role || !report.ReadOnly || report.ExportLUN != 0 ||
-		run == "" || busModule == "" || storageModule == "" {
-		return "", "", errors.New("protected relay requires a fixed read-only root at LUN 0 and staged modules")
+		run == "" || busModule == "" || storageModule == "" || timesyncModule == "" {
+		return "", "", errors.New("protected relay requires a fixed read-only root at LUN 0 and staged bus, storage and time modules")
 	}
 	if _, err := sibling.RPDeviceIdentityMatch(report.ControllerID, report.LUN); err != nil {
 		return "", "", err
@@ -128,7 +129,8 @@ func protectedSiblingRelayCommands(run, busModule, storageModule string,
 		siblingBusLoadCommand(busModule) +
 		siblingInstanceDiscoveryCommand() + siblingVsockReadyCommand(diodeRole) +
 		`[ "$sb_peer" = 3 ] || { echo 'protected relay peer CID mismatch' >&2; exit 1; }; ` +
-		storage + `; exec /bin/gcs -sibling-relay -relay-ready ` + marker
+		`insmod ` + shellSingleQuote(timesyncModule) + `; ` +
+		storage + `; exec /bin/gcs -sibling-relay -relay-ready ` + marker + ` -sibling-log-relay`
 	// This is an independently checked guest command, not stdout-marker
 	// parsing. Its success still says nothing about workload Start completion.
 	ready = `set -eu; n=0; until [ -f ` + marker + ` ]; do n=$((n+1)); ` +
@@ -137,6 +139,10 @@ func protectedSiblingRelayCommands(run, busModule, storageModule string,
 		`echo 'protected relay readiness timed out' >&2; exit 1; fi; sleep 0.1; done`
 	return command, ready, nil
 }
+
+// protectedSiblingTimesyncReadyPath is created by the separate Linux time
+// provider under the staged diode tool directory.
+const protectedSiblingTimesyncReadyPath = "/run/dtb-exec/timesync-relay.ready"
 
 // configureProtectedSiblingRelay binds real cmd/GCS operations to the retained
 // root owner used by runProtectedSibling. It must precede the single start;

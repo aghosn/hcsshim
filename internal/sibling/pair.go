@@ -159,6 +159,9 @@ func decodeConfig(reader io.Reader) (*Config, error) {
 			config.PageMetadataOutputPath != "" || config.DiodePartitionSealMask != nil || config.WorkloadPartitionSealMask != nil) {
 			return nil, errors.New("protected Unikraft requires workload_vmbus_no_rp and does not support page export or startup partition masks")
 		}
+		if config.WorkloadVmbusNoRp && config.WorkloadPartitionSealMask != nil {
+			return nil, errors.New("paired workload partition sealing is selected by measured boot, not a host startup mask")
+		}
 	} else if config.DiodePartitionSealMask != nil || config.WorkloadPartitionSealMask != nil ||
 		config.RunID != "" || config.CleanupReceiptPath != "" {
 		return nil, errors.New("partition masks and cleanup receipt identity require protected_shared")

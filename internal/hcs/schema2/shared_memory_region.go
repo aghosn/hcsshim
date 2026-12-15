@@ -35,6 +35,14 @@ const (
 	ProtectedSharedBackingImport    ProtectedSharedBackingMode = "Import"
 )
 
+// ProtectedSharedPurpose identifies the region's role in a paired VM.
+type ProtectedSharedPurpose string
+
+const (
+	ProtectedSharedPurposeSibling     ProtectedSharedPurpose = "Sibling"
+	ProtectedSharedPurposeAttestation ProtectedSharedPurpose = "Attestation"
+)
+
 type SharedMemoryRegion struct {
 	SectionName string `json:"SectionName,omitempty"`
 
@@ -53,6 +61,9 @@ type SharedMemoryRegion struct {
 	ProtectedSharedControllerUri string                     `json:"ProtectedSharedControllerUri,omitempty"`
 	ProtectedSharedBackingMode   ProtectedSharedBackingMode `json:"ProtectedSharedBackingMode,omitempty"`
 	ProtectedSharedOperation     ProtectedSharedAction      `json:"ProtectedSharedOperation,omitempty"`
+	// Both fields are omitted for legacy regions. A nil seal choice defaults to false.
+	ProtectedSharedPurpose  ProtectedSharedPurpose `json:"ProtectedSharedPurpose,omitempty"`
+	SealBackingAfterInstall *bool                  `json:"SealBackingAfterInstall,omitempty"`
 	// Bootstrap create requires lease zero; Import create and all modifies
 	// require the actual lease. Lifetime zero uses VID-owned descriptors.
 	// Offset/Length above are bytes; private indices/counts are 4-KiB pages.

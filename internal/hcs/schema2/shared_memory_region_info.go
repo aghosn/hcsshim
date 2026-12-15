@@ -26,7 +26,7 @@ type SharedMemoryRegionInfo struct {
 	ProtectedShared *ProtectedSharedRegionInfo `json:"ProtectedShared,omitempty"`
 }
 
-// ProtectedSharedRegionInfo is the complete private v2 cached last-action
+// ProtectedSharedRegionInfo is the complete private cached last-action
 // receipt, not live HV inventory. InitializedPages retains the known initialized
 // prefix across Install/Remove/action resets; it is not unreclaimed/live pages.
 // OperationResultValid describes only the actual last native result. Successful
@@ -44,6 +44,14 @@ type ProtectedSharedRegionInfo struct {
 	OperationStatus      uint32 `json:"OperationStatus"`
 	OperationResultValid bool   `json:"OperationResultValid"`
 	PagesProcessed       uint32 `json:"PagesProcessed"`
+	// V3 alone reports the purpose and the cumulative confirmed startup prefix.
+	ProtectedSharedPurpose ProtectedSharedPurpose `json:"ProtectedSharedPurpose,omitempty"`
+	StartupSealedPages     *uint64                `json:"StartupSealedPages,omitempty"`
+}
+
+// Valid reports whether p identifies one of the two paired region purposes.
+func (p ProtectedSharedPurpose) Valid() bool {
+	return p == ProtectedSharedPurposeSibling || p == ProtectedSharedPurposeAttestation
 }
 
 // decodeProtectedSharedObject requires exact, complete nonnull private fields.
@@ -91,22 +99,33 @@ func decodeProtectedSharedObject(data []byte, required []string, destination any
 	return json.Unmarshal(data, destination)
 }
 
-// UnmarshalJSON publishes a complete v2 receipt atomically. Missing/null/unknown
+// UnmarshalJSON publishes a complete v2 or v3 receipt atomically. Missing/null/unknown
 // fields, invalid widths and other versions preserve the receiver and fail.
 // The caller exclusively owns p; action/identity validation belongs to consumers.
 func (p *ProtectedSharedRegionInfo) UnmarshalJSON(data []byte) error {
 	type region ProtectedSharedRegionInfo
 	var next region
-	err := decodeProtectedSharedObject(data, []string{
+	var header struct{ Version uint32 }
+	if err := json.Unmarshal(data, &header); err != nil {
+		return err
+	}
+	required := []string{
 		"Version", "Prepared", "Installed", "Removed", "LeaseId", "PageCount",
 		"InitializedPages", "OperationHresult", "OperationStatus",
 		"OperationResultValid", "PagesProcessed",
-	}, &next)
-	if err != nil {
+	}
+	switch header.Version {
+	case 2:
+	case 3:
+		required = append(required, "ProtectedSharedPurpose", "StartupSealedPages")
+	default:
+		return fmt.Errorf("unsupported protected receipt version %d", header.Version)
+	}
+	if err := decodeProtectedSharedObject(data, required, &next); err != nil {
 		return fmt.Errorf("decode ProtectedSharedRegionInfo: %w", err)
 	}
-	if next.Version != 2 {
-		return fmt.Errorf("unsupported protected receipt version %d", next.Version)
+	if next.Version == 3 && !next.ProtectedSharedPurpose.Valid() {
+		return fmt.Errorf("invalid protected receipt purpose %q", next.ProtectedSharedPurpose)
 	}
 	*p = ProtectedSharedRegionInfo(next)
 	return nil
@@ -114,7 +133,7 @@ func (p *ProtectedSharedRegionInfo) UnmarshalJSON(data []byte) error {
 
 // UnmarshalJSON preserves ordinary optional/permissive region decoding, but a
 // present protected member requires the entire exact outer frame and nonnull
-// v2 receipt. Case-folded private names cannot silently become ordinary data.
+// private receipt. Case-folded private names cannot silently become ordinary data.
 // Errors preserve the exclusively owned receiver; no partial receipt is valid.
 func (p *SharedMemoryRegionInfo) UnmarshalJSON(data []byte) error {
 	type region SharedMemoryRegionInfo

@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	hcsschema "github.com/Microsoft/hcsshim/internal/hcs/schema2"
 	hcsv2 "github.com/Microsoft/hcsshim/internal/hcs/v2"
 	"github.com/Microsoft/hcsshim/internal/protocol/guestrequest"
+	"golang.org/x/sys/windows"
 )
 
 const sharedMemoryRegionProperty = "SharedMemoryRegion"
@@ -83,7 +85,7 @@ func (uvm *UtilityVM) SharedMemoryRegions(ctx context.Context) ([]hcsschema.Shar
 
 // parseSharedMemoryRegionResponse accepts the ordinary array/legacy wrappers.
 // A malformed private frame must not lose its error through a wrapper retry;
-// all shapes use the strict v2 decoder, publishing nothing on error.
+// all shapes use the strict versioned decoder, publishing nothing on error.
 // Ordinary optional fields and null/empty arrays keep their existing behavior.
 func parseSharedMemoryRegionResponse(
 	response json.RawMessage,
@@ -144,26 +146,117 @@ func ValidateProtectedSharedRegion(r hcsschema.SharedMemoryRegion) error {
 	if uint64(r.Length) > math.MaxUint64-uint64(r.StartOffset) {
 		return fmt.Errorf("protected section byte range overflows")
 	}
+	if (r.ProtectedSharedPurpose != "" && !r.ProtectedSharedPurpose.Valid()) ||
+		(r.ProtectedSharedPurpose == "" && r.SealBackingAfterInstall != nil) {
+		return errors.New("invalid protected shared-memory purpose/startup seal choice")
+	}
 	return nil
+}
+
+// protectedEndpointRegion locates the protected link named by the sole endpoint.
+// Legacy diagnostic regions need not have an endpoint; they do not match here.
+func protectedEndpointRegion(opts *OptionsLCOW, role hcsschema.SiblingCommunicationEndpointRole) *LCOWSharedMemoryRegion {
+	if len(opts.SiblingCommunicationEndpoints) != 1 {
+		return nil
+	}
+	endpoint := opts.SiblingCommunicationEndpoints[0]
+	if endpoint.Role != role {
+		return nil
+	}
+	var found *LCOWSharedMemoryRegion
+	for i := range opts.SharedMemoryRegions {
+		r := &opts.SharedMemoryRegions[i]
+		if !r.ProtectedShared || !strings.EqualFold(r.SectionName, endpoint.SharedMemorySectionName) ||
+			(r.ProtectedSharedPurpose != "" && r.ProtectedSharedPurpose != hcsschema.ProtectedSharedPurposeSibling) {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = r
+	}
+	return found
+}
+
+// protectedWorkloadLink returns the mediated workload's protected Import region.
+func protectedWorkloadLink(opts *OptionsLCOW) *LCOWSharedMemoryRegion {
+	if opts.ConfidentialLCOWOptions == nil || !opts.SiblingRoot {
+		return nil
+	}
+	r := protectedEndpointRegion(opts, hcsschema.SiblingCommunicationEndpointRoleWorkload)
+	if r == nil || r.ProtectedSharedBackingMode != hcsschema.ProtectedSharedBackingImport {
+		return nil
+	}
+	return r
+}
+
+// validatePairedProtectedRegions checks the fixed per-VM shape and startup policy.
+func validatePairedProtectedRegions(opts *OptionsLCOW) error {
+	if opts.ConfidentialLCOWOptions == nil || opts.ConfidentialCommonOptions == nil {
+		return errors.New("paired protected regions require confidential LCOW options")
+	}
+	role := hcsschema.SiblingCommunicationEndpointRoleBackend
+	mode := hcsschema.ProtectedSharedBackingBootstrap
+	var attestationBytes int32 = 0x200000
+	if opts.SiblingRoot {
+		role = hcsschema.SiblingCommunicationEndpointRoleWorkload
+		mode = hcsschema.ProtectedSharedBackingImport
+		attestationBytes = 0x202000
+	}
+	link := protectedEndpointRegion(opts, role)
+	if opts.HclEnabled == nil || *opts.HclEnabled || len(opts.SharedMemoryRegions) != 2 ||
+		link == nil || link.ProtectedSharedPurpose != hcsschema.ProtectedSharedPurposeSibling ||
+		link.Length != 32<<20 || link.ProtectedSharedBackingMode != mode ||
+		sealsProtectedBacking(*link) != opts.SiblingRoot || opts.SiblingRoot != opts.WorkloadVmbusNoRp {
+		return errors.New("invalid paired protected sibling link or VM role")
+	}
+	group, err := guid.FromString(opts.SiblingCommunicationEndpoints[0].GroupID)
+	if err != nil || group == (guid.GUID{}) {
+		return errors.New("paired protected endpoint requires a nonzero group GUID")
+	}
+	for i := range opts.SharedMemoryRegions {
+		r := &opts.SharedMemoryRegions[i]
+		if !r.ProtectedShared || !r.AllowGuestWrite || r.StartOffset != 0 ||
+			(r != link && (r.ProtectedSharedPurpose != hcsschema.ProtectedSharedPurposeAttestation ||
+				r.Length != attestationBytes || r.ProtectedSharedBackingMode != hcsschema.ProtectedSharedBackingBootstrap ||
+				!sealsProtectedBacking(*r))) {
+			return errors.New("invalid paired protected attestation or mapping settings")
+		}
+	}
+	return nil
+}
+
+// sealsProtectedBacking resolves the default-off startup choice.
+func sealsProtectedBacking(r hcsschema.SharedMemoryRegion) bool {
+	return r.SealBackingAfterInstall != nil && *r.SealBackingAfterInstall
 }
 
 // validateProtectedSharedOptions checks startup-only fields and exact borrowed
 // file-capability matches before creation. Bootstrap expects lease zero; Import
 // requires the observed nonzero lease. Ordinary settings remain resource-free
-// and cannot smuggle private fields. With protected backing, sibling-root boot
-// permits only one Import region. The Unikraft diode VM uses Bootstrap mode
-// and must borrow the controller for that same region.
+// and cannot smuggle private fields. Paired VMs borrow one distinct controller
+// per region; legacy sibling-root boot permits only one Import region.
 // It neither closes originals nor proves that the underlying handles are valid.
 func validateProtectedSharedOptions(opts *OptionsLCOW) error {
 	controllers := make(map[string]bool)
 	sections := make(map[string]bool)
+	paired := false
+	for _, r := range opts.SharedMemoryRegions {
+		paired = paired || r.ProtectedSharedPurpose != ""
+	}
+	if paired {
+		if err := validatePairedProtectedRegions(opts); err != nil {
+			return err
+		}
+	}
 	for _, r := range opts.SharedMemoryRegions {
 		if !r.ProtectedShared {
 			if r.ProtectedSharedControllerUri != "" ||
 				(r.ProtectedSharedBackingMode != "" && r.ProtectedSharedBackingMode != hcsschema.ProtectedSharedBackingNone) ||
 				(r.ProtectedSharedOperation != "" && r.ProtectedSharedOperation != hcsschema.ProtectedSharedNone) ||
 				r.ProtectedSharedLeaseId != 0 || r.ProtectedSharedLifetimeId != 0 ||
-				r.ProtectedSharedPageIndex != 0 || r.ProtectedSharedPageCount != 0 {
+				r.ProtectedSharedPageIndex != 0 || r.ProtectedSharedPageCount != 0 ||
+				r.ProtectedSharedPurpose != "" || r.SealBackingAfterInstall != nil {
 				return fmt.Errorf("private shared-memory fields without protected opt-in")
 			}
 			continue
@@ -171,14 +264,9 @@ func validateProtectedSharedOptions(opts *OptionsLCOW) error {
 		if err := ValidateProtectedSharedRegion(r); err != nil {
 			return err
 		}
-		if opts.Appliance != nil {
-			if err := validateProtectedApplianceBootstrap(opts, r); err != nil {
-				return err
-			}
-		}
 		// A mediated workload root uses the diode's single installed backing.
 		// Do not admit Bootstrap or a mixture with ordinary/other regions.
-		if opts.SiblingRoot && (len(opts.SharedMemoryRegions) != 1 ||
+		if !paired && opts.SiblingRoot && (len(opts.SharedMemoryRegions) != 1 ||
 			r.ProtectedSharedBackingMode != hcsschema.ProtectedSharedBackingImport) {
 			return fmt.Errorf("protected sibling-root boot requires a single Import region")
 		}
@@ -188,27 +276,47 @@ func validateProtectedSharedOptions(opts *OptionsLCOW) error {
 			(r.ProtectedSharedBackingMode == hcsschema.ProtectedSharedBackingImport && r.ProtectedSharedLeaseId == 0) {
 			return fmt.Errorf("invalid protected startup action or expected lease")
 		}
-		if sections[r.SectionName] {
+		section, uri := strings.ToUpper(r.SectionName), strings.ToUpper(r.ProtectedSharedControllerUri)
+		if sections[section] || controllers[uri] {
 			return fmt.Errorf("duplicate protected shared-memory section %q", r.SectionName)
 		}
-		sections[r.SectionName] = true
-		controllers[r.ProtectedSharedControllerUri] = true
+		sections[section] = true
+		controllers[uri] = true
+	}
+	if opts.Appliance != nil && len(controllers) != 0 {
+		if err := validateProtectedApplianceBootstrap(opts); err != nil {
+			return err
+		}
 	}
 
 	// A URI is only a selector. Exactly one real file resource must back each
 	// selected controller, and private options must not attach unrelated handles.
 	seen := make(map[string]bool)
+	handles := make(map[syscall.Handle]bool)
 	for _, resource := range opts.ProtectedSharedResources {
-		if !controllers[resource.URI] || seen[resource.URI] ||
+		uri := strings.ToUpper(resource.URI)
+		if !controllers[uri] || seen[uri] || handles[resource.Handle] ||
 			resource.Type != computecore.HcsResourceTypeFile ||
 			resource.Handle == 0 || resource.Handle == syscall.InvalidHandle {
 			return fmt.Errorf("invalid, duplicate or unselected protected controller capability")
 		}
-		seen[resource.URI] = true
+		seen[uri] = true
+		handles[resource.Handle] = true
 	}
 	for uri := range controllers {
 		if !seen[uri] {
 			return fmt.Errorf("protected startup requires controller capability %q", uri)
+		}
+		if paired {
+			// Different handle values may be duplicates of the same controller file.
+			compare := windows.NewLazySystemDLL("kernelbase.dll").NewProc("CompareObjectHandles")
+			if err := compare.Find(); err != nil {
+				return fmt.Errorf("compare paired protected controller capabilities: %w", err)
+			}
+			a, b := opts.ProtectedSharedResources[0], opts.ProtectedSharedResources[1]
+			if same, _, _ := compare.Call(uintptr(a.Handle), uintptr(b.Handle)); same != 0 {
+				return errors.New("paired regions cannot share a controller file")
+			}
 		}
 	}
 	return nil
@@ -217,12 +325,14 @@ func validateProtectedSharedOptions(opts *OptionsLCOW) error {
 // validateProtectedApplianceBootstrap restricts protected VMGS appliances to
 // the owned diode geometry, prepared uplink and permanent root0. VerifyOptions
 // also applies its normal appliance checks; Start must still validate the export.
-func validateProtectedApplianceBootstrap(opts *OptionsLCOW, region LCOWSharedMemoryRegion) error {
+func validateProtectedApplianceBootstrap(opts *OptionsLCOW) error {
+	region := protectedEndpointRegion(opts, hcsschema.SiblingCommunicationEndpointRoleBackend)
 	if opts.Options == nil || opts.ConfidentialLCOWOptions == nil || opts.ConfidentialCommonOptions == nil ||
 		!opts.Appliance.NativeStorageControl || opts.SiblingRoot || opts.UseGuestConnection ||
 		opts.WorkloadVmbusNoRp || opts.TimesyncRelayID != nil || opts.DisableTimeSyncService ||
 		opts.VPMemDeviceCount != 0 || len(opts.AssignedDevices) != 0 ||
-		len(opts.SharedMemoryRegions) != 1 || region.ProtectedSharedBackingMode != hcsschema.ProtectedSharedBackingBootstrap ||
+		region == nil || (region.ProtectedSharedPurpose == "" && len(opts.SharedMemoryRegions) != 1) ||
+		region.ProtectedSharedBackingMode != hcsschema.ProtectedSharedBackingBootstrap ||
 		region.StartOffset != 0 || region.Length != 32<<20 || !region.AllowGuestWrite ||
 		len(opts.SiblingCommunicationEndpoints) != 1 {
 		return errors.New("protected appliance requires one native diode Bootstrap region and endpoint")
@@ -230,7 +340,7 @@ func validateProtectedApplianceBootstrap(opts *OptionsLCOW, region LCOWSharedMem
 	endpoint := opts.SiblingCommunicationEndpoints[0]
 	group, err := guid.FromString(endpoint.GroupID)
 	if err != nil || group == (guid.GUID{}) || endpoint.Role != hcsschema.SiblingCommunicationEndpointRoleBackend ||
-		endpoint.SharedMemorySectionName != region.SectionName {
+		!strings.EqualFold(endpoint.SharedMemorySectionName, region.SectionName) {
 		return errors.New("protected appliance requires the Bootstrap region's matching backend endpoint and group")
 	}
 	if opts.ProcessorCount != 1 || opts.MemorySizeInMB != 130 {
@@ -259,20 +369,65 @@ func validateProtectedApplianceBootstrap(opts *OptionsLCOW, region LCOWSharedMem
 	return nil
 }
 
-// ValidateProtectedSharedOperationResultStructure checks complete v2 cached
+// ValidateProtectedSharedOperationResultStructure checks versioned cached
 // framing, local owner consistency and immutable lease/page identity. pages uses
 // 4-KiB units; lease zero permits discovery. It does not judge action success.
 // InitializedPages is a retained known prefix, never live inventory or reclaim
 // proof. The caller exclusively owns p; failure does not invalidate owned native
 // resources or authorize discarding progress/owners.
 func ValidateProtectedSharedOperationResultStructure(p *hcsschema.ProtectedSharedRegionInfo, lease, pages uint64) error {
-	if p == nil || p.Version != 2 || p.LeaseId == 0 || pages == 0 ||
+	if p == nil || p.LeaseId == 0 || pages == 0 ||
 		(lease != 0 && p.LeaseId != lease) || p.PageCount != pages ||
 		p.InitializedPages > pages || p.PagesProcessed > 4 || uint64(p.PagesProcessed) > pages ||
 		(!p.OperationResultValid && (p.PagesProcessed != 0 || p.OperationStatus != 0)) ||
 		(p.Removed && (p.Prepared || p.Installed)) ||
 		(p.Installed && (!p.Prepared || p.InitializedPages != pages)) {
 		return fmt.Errorf("malformed or mismatched protected operation receipt")
+	}
+	switch p.Version {
+	case 2:
+		if p.ProtectedSharedPurpose == "" && p.StartupSealedPages == nil {
+			return nil
+		}
+	case 3:
+		if p.ProtectedSharedPurpose.Valid() && p.StartupSealedPages != nil &&
+			*p.StartupSealedPages <= p.InitializedPages {
+			return nil
+		}
+	}
+	return errors.New("invalid protected receipt revision or startup prefix")
+}
+
+// ValidateProtectedSharedRegionResult binds cached progress to the configured
+// region and its actual lease, without requiring the last action to succeed.
+func ValidateProtectedSharedRegionResult(p *hcsschema.ProtectedSharedRegionInfo, r hcsschema.SharedMemoryRegion) error {
+	if err := ValidateProtectedSharedOperationResultStructure(p, r.ProtectedSharedLeaseId, uint64(r.Length)/4096); err != nil {
+		return err
+	}
+	if p.ProtectedSharedPurpose != r.ProtectedSharedPurpose ||
+		(!sealsProtectedBacking(r) && p.StartupSealedPages != nil && *p.StartupSealedPages != 0) {
+		return errors.New("protected receipt purpose or startup prefix disagrees with configuration")
+	}
+	return nil
+}
+
+// ValidatePairedProtectedStartupResult checks Install and the exact startup
+// seal completion against the region's immutable policy and final native batch.
+func ValidatePairedProtectedStartupResult(p *hcsschema.ProtectedSharedRegionInfo, r hcsschema.SharedMemoryRegion) error {
+	if err := ValidateProtectedSharedRegionResult(p, r); err != nil {
+		return err
+	}
+	if p.Version != 3 || !p.Prepared || !p.Installed || p.Removed ||
+		p.InitializedPages != p.PageCount || p.OperationHresult != 0 || p.OperationStatus != 0 {
+		return errors.New("missing successful paired protected installation")
+	}
+	if sealsProtectedBacking(r) {
+		if *p.StartupSealedPages != p.PageCount || !p.OperationResultValid ||
+			p.PagesProcessed != uint32((p.PageCount-1)%4+1) {
+			return errors.New("missing complete startup seal")
+		}
+	} else if p.OperationResultValid {
+		return errors.New("unexpected native batch for startup-open region")
 	}
 	return nil
 }
@@ -312,7 +467,7 @@ func ValidateProtectedSharedStartupResult(p *hcsschema.ProtectedSharedRegionInfo
 	if err := ValidateProtectedSharedOperationResult(p, lease, pages); err != nil {
 		return err
 	}
-	if !p.Prepared || !p.Installed || p.Removed || p.InitializedPages != pages || p.OperationResultValid {
+	if p.Version != 2 || !p.Prepared || !p.Installed || p.Removed || p.InitializedPages != pages || p.OperationResultValid {
 		return fmt.Errorf("missing completed protected startup installation receipt")
 	}
 	return nil
@@ -333,7 +488,7 @@ func (uvm *UtilityVM) protectedSharedOperationReceipt(ctx context.Context, regio
 	}
 	var found *hcsschema.SharedMemoryRegionInfo
 	for i := range regions {
-		if regions[i].SectionName == region.SectionName {
+		if strings.EqualFold(regions[i].SectionName, region.SectionName) {
 			if found != nil {
 				return nil, fmt.Errorf("duplicate protected region response")
 			}
@@ -347,7 +502,7 @@ func (uvm *UtilityVM) protectedSharedOperationReceipt(ctx context.Context, regio
 	if _, err := SharedMemoryByteGPA(found.GuestPhysicalAddress, int64(region.Length)); err != nil {
 		return p, err
 	}
-	return p, ValidateProtectedSharedOperationResultStructure(p, region.ProtectedSharedLeaseId, uint64(region.Length)/4096)
+	return p, ValidateProtectedSharedRegionResult(p, region)
 }
 
 // ProtectedSharedOperationResult returns a structurally/status-checked cached
@@ -397,6 +552,9 @@ func validateProtectedSharedModify(region hcsschema.SharedMemoryRegion, resource
 			return fmt.Errorf("invalid protected removal range")
 		}
 	case hcsschema.ProtectedSharedSeal, hcsschema.ProtectedSharedBeginTeardown, hcsschema.ProtectedSharedReclaim:
+		if region.ProtectedSharedOperation == hcsschema.ProtectedSharedSeal && sealsProtectedBacking(region) {
+			return errors.New("cannot repeat startup seal through Modify")
+		}
 		if region.ProtectedSharedPageCount == 0 || region.ProtectedSharedPageCount > 4 ||
 			region.ProtectedSharedPageIndex >= pages ||
 			uint64(region.ProtectedSharedPageCount) > pages-region.ProtectedSharedPageIndex {
@@ -417,6 +575,24 @@ func validateProtectedSharedModify(region hcsschema.SharedMemoryRegion, resource
 // Cancellation/failed receipt acquisition never proves no work or safe release.
 func (uvm *UtilityVM) ModifyProtectedSharedWithOutcome(ctx context.Context, region hcsschema.SharedMemoryRegion, resource hcsv2.OperationResource) ProtectedSharedModifyOutcome {
 	var outcome ProtectedSharedModifyOutcome
+	if opts, ok := uvm.createOpts.(*OptionsLCOW); ok {
+		for _, created := range opts.SharedMemoryRegions {
+			if !strings.EqualFold(created.SectionName, region.SectionName) {
+				continue
+			}
+			if (region.ProtectedSharedPurpose != "" && region.ProtectedSharedPurpose != created.ProtectedSharedPurpose) ||
+				(region.SealBackingAfterInstall != nil &&
+					(created.ProtectedSharedPurpose == "" || sealsProtectedBacking(region) != sealsProtectedBacking(created))) ||
+				(region.ProtectedSharedOperation == hcsschema.ProtectedSharedSeal && sealsProtectedBacking(created)) {
+				outcome.ActionError = errors.New("protected Modify cannot change or repeat the startup seal policy")
+				return outcome
+			}
+			// Bind the receipt to creation policy even when Modify omitted it.
+			region.ProtectedSharedPurpose = created.ProtectedSharedPurpose
+			region.SealBackingAfterInstall = created.SealBackingAfterInstall
+			break
+		}
+	}
 	if err := validateProtectedSharedModify(region, resource); err != nil {
 		outcome.ActionError = err
 		return outcome

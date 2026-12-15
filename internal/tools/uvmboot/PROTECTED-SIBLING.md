@@ -187,11 +187,37 @@ CID4 through the diode, without direct fallback. Protection applies to peer
 backing, including storage transfer buffers; diode/host disk I/O and the
 provider's separate bounce buffers are unchanged.
 
-Diode Bootstrap receipt/lease validation precedes workload Import creation.
+The paired launcher requires matched measured images with `AHVB` support and
+the native v3 startup receipt. It owns three independent memory sections and
+controllers: the 32 MiB `Sibling` link, the diode's private 512-page (2 MiB)
+`Attestation` backing, and the workload's private 514-page (`0x202000` byte)
+`Attestation` backing. Only the link is named by a sibling endpoint. Neither
+VM receives the other's attestation controller. The workload keeps no-RP
+VMBus and does not receive an empty RP SCSI controller. The mediated launcher
+requires the matching `diode_timesyncvsp.ko` beside `sibling_bus.ko`. A separate
+foreground timesync provider bridges the workload's run-specific Windows pipe
+without waiting for a sample or clock convergence.
+
+Workload Import creation requires two checked diode Install receipts: the
+link is initialized and still open, and the diode attestation backing is
+fully startup-sealed. Before the workload can run, the worker installs both
+of its mappings and closes admission to both backings. The launcher checks
+v3 receipts by section and purpose, including the explicit zero startup
+prefix on the diode link and the complete 8192-, 512- or 514-page prefix
+where sealing was selected. These are cached worker observations, not
+attestation or release authority.
+
 Early foreground-owned diode bootstrap/provider/relay setup overlaps workload
 native startup without workload GCS/IP dependencies. ConfigureGCSRelay precedes
 workload Start; handshake plus Import receipt and explicit relay readiness
-precede network setup and required backing admission sealing.
+precede network setup. There is no post-GCS backing seal in paired mode.
+The paired workload takes its partition mask from the measured boot image,
+not the host startup flag; the host diode partition control remains separate.
+
+The following boot-server and relay-image examples describe the previous
+guest workflow. The S3 backing change alone does not produce compatible
+guest builds or replace those commands; the matched guest rollout is S7.
+
 After diode tool staging and BEFORE workload Start, the pair creates a separate
 foreground `/run/dtb-exec/ahv-guest-ctl boot-server` through its owned service
 list, not behind the relay's terminal `exec /bin/gcs`. Process creation is not
@@ -463,15 +489,15 @@ or page-metadata host export. Preparation requires only sibling bus, storage
 and network providers, iptables and the AHV tool, not benchmark/covert tools.
 Standalone tool staging, masks and optional pause remain unchanged.
 
-The same concrete `internal/sibling/protected_memory.go` backing/controller
-is used by standalone and owned startup. Owned Bootstrap-before-Import,
-root/GCS service overlap, readiness and required backing admission sealing
-precede selected diode then workload partition seals. Backing admission sealing
-is distinct from a partition mask. Omission makes no call; zero and all uint64
-bits remain exact optional decimal strings. Seals finish before sandbox
-infrastructure or application containers are created. Post-seal containers
-and late AHV with `0x1` remain **pending hardware acceptance**: report native/
-guest errors, never weaken masks or move sealing.
+Both launchers use `internal/sibling/protected_memory.go`; paired startup also
+uses `protected_regions.go` to own all three leases. The owned Linux no-RP
+profile and the measured `aegis_protected=1` Unikraft profile use the same
+startup policy as mediated `uvmboot`. The legacy direct-root diagnostic and
+unmarked Unikraft bring-up keep single-region v2 receipts. Outside paired mode,
+startup masks retain exact optional presence, including zero and all uint64
+bits. Backing admission is distinct from partition sealing. Post-seal
+containers remain **pending hardware acceptance**: report native or guest
+errors rather than weakening a mask or moving sealing.
 
 Early mode uses the measured AHV relay-root image. `LateAhvAttestation` selects
 the unmarked relay-root image during preparation only; it is not a shim flag.
@@ -496,12 +522,12 @@ actual native exit observation. Root/storage may remain attached until their VMs
 ordinary cleanup; there is no mandatory driver unload, disconnect, successful
 SCSI drain, service Wait/ExitCode or guest signal prerequisite.
 
-After both known native exits, the pair attempts BeginTeardown/Reclaim despite
-ordinary guest/disk/log diagnostics. Native participant, registration and exact
-progress checks still decide reclaim, followed by the unchanged authorized zero
-verification and backing/controller release. Unknown native creation, exit or
-progress retains the owner and blocks shim shutdown. Cleanup is decided once;
-repeated deletion never replays native controls.
+In paired mode, the owner observes actual exits and joins startup and forward
+borrowers before retiring their leases. It runs BeginTeardown, Reclaim and
+zero-verifying Release separately for each eligible backing. A cleanup
+failure on one does not skip independent eligible backings. Unknown creation,
+exit or progress retains the affected backings and blocks shim shutdown.
+Cleanup is decided once; repeated deletion never replays native controls.
 
 Existing `owner.json` records protected selection, the fresh session's run ID,
 expected receipt path, dispatch and sandbox reconciliation. Protected CRI
@@ -904,8 +930,11 @@ only recognized framed zero-progress reclaim contention is retried under the
 cleanup deadline. Whole initialized-backing zero verification happens **only
 after authorized full reclaim**, followed by resource/copy release. A cached
 Remove/Installed/InitializedPages property is not drain or release authority.
-Combined cleanup instead uses the workload-first dependency ordering above;
-it must not tear down backing while the workload/provider still depends on it.
+Paired mediated cleanup uses the workload-first dependency ordering above.
+Actual VM exit, not a cached Remove flag, establishes that a participant has
+stopped. The launcher retires the three eligible leases independently after
+borrower drainage, and reports success only after every backing is reclaimed,
+verified zero and released.
 
 Unknown startup ownership, malformed progress, incomplete teardown/reclaim,
 unjoined borrowers or failed scrub verification must remain errors. No
@@ -914,9 +943,11 @@ safe after bootstrap dispatch. In the final history, `lease` is the lease
 identity; `initialized`, `sealed`, `teardown`, and `reclaimed` are contiguous
 prefix counts in **4-KiB pages**, not bytes; `zero-verified-bytes` counts
 verified **bytes**; and `unknown` is a boolean uncertainty flag.
-Retained owners are **in-process only**: launcher exit/native fallback cleanup
-determine actual lifetime, not a persistence promise. Record unresolved cleanup
-as unresolved, not as zero work or successful reclamation.
+On incomplete paired cleanup, the launcher reports the failure and stays
+running with the owning handles and prepared inputs for manual recovery.
+Repeated stop does not replay native controls. Retention is **in-process only**;
+forced exit is not safe release or a persistence guarantee. Record unresolved
+cleanup as unresolved, not as zero work or successful reclamation.
 
 For startup errors, first check exact artifacts, export/IID availability,
 resource handle rights and version/framing diagnostics. Optional troubleshooting:

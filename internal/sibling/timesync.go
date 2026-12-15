@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Microsoft/go-winio"
+	"github.com/Microsoft/go-winio/pkg/guid"
 	"github.com/Microsoft/hcsshim/internal/cmd"
 	"github.com/Microsoft/hcsshim/internal/cow"
 	"github.com/Microsoft/hcsshim/internal/timesync"
@@ -26,6 +27,9 @@ const timesyncRelayReadyPath = "/run/sibling-exec/timesync-relay.ready"
 // process/output callbacks. Native termination never waits for either owner.
 type pairTimesync struct {
 	pair          *protectedPair
+	relayCtx      context.Context
+	relayID       guid.GUID
+	relayStop     func(error)
 	command       *cmd.Cmd
 	input         *io.PipeReader
 	requests      *io.PipeWriter
@@ -115,42 +119,62 @@ func (s *timesyncCommandOutput) ReadFrom(src io.Reader) (int64, error) {
 // setup budgets; established I/O and exit observation retain the pair lifetime.
 // Any terminal process/pump loss stops the pair, independently of I/O drainage.
 func (p *protectedPair) startTimesync(setup context.Context) error {
-	if err := setup.Err(); err != nil {
-		return err
+	relay, err := StartLinuxTimesyncRelay(setup, p.ctx, p.stop, p.diode.vm,
+		*p.workload.options.TimesyncRelayID, timesyncRelayReadyPath, p.log)
+	if relay != nil {
+		p.timesync = relay.relay
+		p.timesync.pair = p
 	}
-	if err := p.ctx.Err(); err != nil {
-		return context.Cause(p.ctx)
+	return err
+}
+
+// LinuxTimesyncRelay owns the foreground Linux provider process and the native
+// time-pipe bridge, separately from any GCS or disk relay.
+type LinuxTimesyncRelay struct {
+	relay *pairTimesync
+}
+
+// StartLinuxTimesyncRelay starts the provider without waiting for workload
+// boot. The diode must load its timesync provider module as part of bus setup.
+// On error a returned relay remains owned by the caller through cleanup.
+func StartLinuxTimesyncRelay(setup, lifetime context.Context, stop func(error), diode cow.ProcessHost,
+	relayID guid.GUID, readyPath string, diagnostics io.Writer) (*LinuxTimesyncRelay, error) {
+	if err := setup.Err(); err != nil {
+		return nil, err
+	}
+	if err := lifetime.Err(); err != nil {
+		return nil, context.Cause(lifetime)
 	}
 	t := &pairTimesync{
-		pair: p, connected: make(chan struct{}), processExited: make(chan struct{}),
+		relayCtx: lifetime, relayID: relayID, relayStop: stop,
+		connected: make(chan struct{}), processExited: make(chan struct{}),
 	}
+	owner := &LinuxTimesyncRelay{relay: t}
 	t.input, t.requests = io.Pipe()
 	t.responses, t.output = io.Pipe()
-	p.timesync = t
-	command := NewJoinedGuestCommand(setup, p.diode.vm, "/bin/gcs",
-		"-sibling-timesync-relay", "-relay-ready", timesyncRelayReadyPath)
+	command := NewJoinedGuestCommand(setup, diode, "/bin/gcs",
+		"-sibling-timesync-relay", "-relay-ready", readyPath)
 	// Only CreateProcess borrows setup. As with startService, the native VM
 	// owner stops the foreground process; no expiring RPC context owns it.
 	command.Context = nil
 	command.Host = timesyncCommandHost{ProcessHost: command.Host}
 	command.Stdin = &timesyncCommandInput{PipeReader: t.input, relay: t}
 	command.Stdout = &timesyncCommandOutput{PipeWriter: t.output, relay: t}
-	command.Stderr = p.log
-	command.Log = command.Log.WithField("protected_run", p.config.RunID).WithField("vm", p.diode.options.ID)
+	command.Stderr = diagnostics
 	t.command = command
 	if err := command.Start(); err != nil {
 		// Before creation stdin is ours; after creation it is transferred and
 		// Cmd's failed-start path closes it. Pipe Close is safe in both cases.
 		t.stopIO()
 		_ = t.input.Close()
-		return fmt.Errorf("protected timesync process create uncertain: %w", err)
+		return owner, fmt.Errorf("protected timesync process create uncertain: %w", err)
 	}
 	acquire, cancelAcquire := context.WithTimeout(setup, protectedPairGCSBudget)
 	t.workers.Add(3)
 	go t.observeProcess()
 	go func() {
 		defer t.workers.Done()
-		<-p.ctx.Done()
+		<-lifetime.Done()
 		t.stopIO()
 	}()
 	go func() {
@@ -158,7 +182,19 @@ func (p *protectedPair) startTimesync(setup context.Context) error {
 		defer cancelAcquire()
 		t.bridge(acquire, t.requests, t.responses)
 	}()
-	return nil
+	return owner, nil
+}
+
+// WaitReady joins native pipe acquisition and checks the diode's provider
+// marker without requiring a first sample or clock convergence.
+func (r *LinuxTimesyncRelay) WaitReady(ctx context.Context, checkProvider func(context.Context) error) error {
+	return r.relay.waitConnected(ctx, checkProvider)
+}
+
+// Drain stops and joins the relay after VM termination. An unjoined relay
+// retains its owner; completed guest exit errors are diagnostic only.
+func (r *LinuxTimesyncRelay) Drain(ctx context.Context) (bool, error) {
+	return r.relay.joinWithContext(ctx)
 }
 
 // startUnikraftTimesync starts listening for the Unikraft diode's timesync
@@ -228,7 +264,11 @@ func (t *pairTimesync) observeProcess() {
 // bridge acquires the immutable workload endpoint and pumps complete IC
 // records. Acquisition cancellation does not shorten a connected pipe lifetime.
 func (t *pairTimesync) bridge(acquire context.Context, toPeer io.Writer, fromPeer io.Reader) {
-	name := `\\.\pipe\hcs-timesync-` + strings.ToLower(t.pair.workload.options.TimesyncRelayID.String())
+	id := t.relayID
+	if t.relayCtx == nil {
+		id = *t.pair.workload.options.TimesyncRelayID
+	}
+	name := `\\.\pipe\hcs-timesync-` + strings.ToLower(id.String())
 	conn, err := acquireTimesyncPipe(acquire, name)
 	if err != nil {
 		t.fail(fmt.Errorf("protected timesync pipe acquisition: %w", err))
@@ -297,7 +337,11 @@ func pumpTimesyncRecords(dst io.Writer, src io.Reader, direction timesync.Direct
 // fail requests the existing native stop path before retiring ordinary I/O.
 // No joins, native ownership locks or guest acknowledgments occur here.
 func (t *pairTimesync) fail(err error) {
-	if t.pair.ctx.Err() == nil {
+	if t.relayCtx != nil {
+		if t.relayCtx.Err() == nil {
+			t.relayStop(err)
+		}
+	} else if t.pair.ctx.Err() == nil {
 		t.pair.stop(err)
 	}
 	t.stopIO()
@@ -330,6 +374,19 @@ func (t *pairTimesync) stopIO() {
 // The appliance startup status supplies independent guest provider evidence;
 // Linux observes its foreground relay's readiness file instead.
 func (t *pairTimesync) waitReady(setup context.Context) error {
+	if t.rootConnected == nil {
+		return t.waitConnected(setup, func(ctx context.Context) error {
+			_, err := t.pair.guest(ctx, &t.pair.diode,
+				`until [ -f `+timesyncRelayReadyPath+` ]; do sleep 0.1; done`)
+			return err
+		})
+	}
+	return t.waitConnected(setup, nil)
+}
+
+// waitConnected is the shared native pipe readiness gate; appliance callers
+// already have independent provider evidence.
+func (t *pairTimesync) waitConnected(setup context.Context, checkProvider func(context.Context) error) error {
 	select {
 	case <-setup.Done():
 		return context.Cause(setup)
@@ -338,9 +395,8 @@ func (t *pairTimesync) waitReady(setup context.Context) error {
 			return err
 		}
 	}
-	if t.rootConnected == nil {
-		if _, err := t.pair.guest(setup, &t.pair.diode,
-			`until [ -f `+timesyncRelayReadyPath+` ]; do sleep 0.1; done`); err != nil {
+	if checkProvider != nil {
+		if err := checkProvider(setup); err != nil {
 			return err
 		}
 		t.providerReady = true
@@ -350,8 +406,12 @@ func (t *pairTimesync) waitReady(setup context.Context) error {
 
 // check rejects dead or incompletely acquired time services before handoff.
 func (t *pairTimesync) check() error {
-	if err := t.pair.ctx.Err(); err != nil {
-		return context.Cause(t.pair.ctx)
+	ctx := t.relayCtx
+	if ctx == nil {
+		ctx = t.pair.ctx
+	}
+	if err := ctx.Err(); err != nil {
+		return context.Cause(ctx)
 	}
 	select {
 	case <-t.processExited:
@@ -376,4 +436,17 @@ func (t *pairTimesync) join() error {
 	t.stopIO()
 	t.workers.Wait()
 	return t.waitErr
+}
+
+// joinWithContext bounds observation of timesync drainage. On timeout, the
+// caller must retain the owner; the single outstanding join is not abandoned.
+func (t *pairTimesync) joinWithContext(ctx context.Context) (bool, error) {
+	done := make(chan error, 1)
+	go func() { done <- t.join() }()
+	select {
+	case err := <-done:
+		return true, err
+	case <-ctx.Done():
+		return false, fmt.Errorf("protected timesync borrowers not joined: %w", ctx.Err())
+	}
 }

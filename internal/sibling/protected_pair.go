@@ -51,8 +51,9 @@ type protectedVMAttempt struct {
 
 // protectedService tracks startup liveness, not backing ownership.
 type protectedService struct {
-	done chan struct{}
-	err  error
+	done   chan struct{}
+	joined chan struct{}
+	err    error
 }
 
 // protectedPair owns the native capability and participant operations. Guest
@@ -61,6 +62,7 @@ type protectedPair struct {
 	pair               *Pair
 	config             *Config
 	backing            *ProtectedBacking
+	regions            *ProtectedPairRegions
 	unikraft           *UnikraftConfig
 	unikraftControl    *diodecontrol.Client
 	applianceRootOwned bool
@@ -354,14 +356,26 @@ func (p *protectedPair) bootstrap(group string) error {
 	p.diode.bundleOwned = true
 	p.nativeMu.Lock()
 	if err = p.ctx.Err(); err == nil {
-		p.backing, err = NewProtectedBacking("hcsshim-protected-"+group, p.config.SharedMemoryBytes)
+		name := "hcsshim-protected-" + group
+		if p.fullUnikraft() || (p.unikraft == nil && p.config.WorkloadVmbusNoRp) {
+			p.regions = &ProtectedPairRegions{}
+			err = p.regions.Acquire(name)
+		} else {
+			p.backing, err = NewProtectedBacking(name, p.config.SharedMemoryBytes)
+		}
 	}
 	p.nativeMu.Unlock()
 	if err != nil {
 		return err
 	}
+	var link string
+	if p.regions != nil {
+		link = p.regions.LinkSectionName()
+	} else {
+		link = p.backing.SectionName()
+	}
 	for _, v := range []*protectedVMAttempt{&p.diode, &p.workload} {
-		v.options.SiblingCommunicationEndpoints[0].SharedMemorySectionName = p.backing.SectionName()
+		v.options.SiblingCommunicationEndpoints[0].SharedMemorySectionName = link
 	}
 	p.pair.cpuGroups, err = preparePairCPUGroups(setup, p.config, p.workload.options, p.diode.options, cpugroup.HostOperations)
 	if err != nil {
@@ -783,15 +797,25 @@ func (p *protectedPair) create(ctx context.Context, v *protectedVMAttempt, mode 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	region, err := p.backing.Region(mode)
-	if err != nil {
-		return err
+	workload := v == &p.workload
+	var err error
+	if p.regions != nil {
+		v.options.SharedMemoryRegions, v.options.ProtectedSharedResources, err = p.regions.Settings(workload)
+		if err != nil {
+			return err
+		}
+		p.regions.MarkCreateAttempt(workload)
+	} else {
+		region, err := p.backing.Region(mode)
+		if err != nil {
+			return err
+		}
+		v.region = region
+		v.options.SharedMemoryRegions = []uvm.LCOWSharedMemoryRegion{region}
+		v.options.ProtectedSharedResources = []hcsv2.OperationResource{p.backing.Resource()}
+		p.backing.MarkCreateAttempt()
 	}
-	v.region = region
-	v.options.SharedMemoryRegions = []uvm.LCOWSharedMemoryRegion{region}
-	v.options.ProtectedSharedResources = []hcsv2.OperationResource{p.backing.Resource()}
 	v.createAttempt = true
-	p.backing.MarkCreateAttempt()
 	v.vm, err = uvm.CreateLCOW(ctx, v.options)
 	if v == &p.diode {
 		p.pair.Diode = v.vm
@@ -799,7 +823,7 @@ func (p *protectedPair) create(ctx context.Context, v *protectedVMAttempt, mode 
 		p.pair.Workload = v.vm
 	}
 	if err != nil {
-		p.backing.MarkUnknown()
+		p.markStartupUnknown(v)
 		return fmt.Errorf("protected create %s (ownership unobservable): %w", v.options.ID, err)
 	}
 	return nil
@@ -921,8 +945,10 @@ func (p *protectedPair) startWithNativeCompletion(ctx context.Context, v *protec
 	}
 	var gpa uint64
 	observed := false
+	callbackRan := false
 	// The callback captures the native outcome even if guest startup cannot finish.
 	err := start(ctx, connectionTimeout, func(ctx context.Context, nativeErr error) (result error) {
+		callbackRan = true
 		// Publish probe evidence after unlocking, but before the later storage
 		// handshake or GCS bootstrap can wait or fail.
 		if p.unikraft != nil {
@@ -941,7 +967,7 @@ func (p *protectedPair) startWithNativeCompletion(ctx context.Context, v *protec
 			unlock()
 		}()
 		if nativeErr != nil {
-			p.backing.MarkUnknown()
+			p.markStartupUnknown(v)
 			p.observeFailedStartup(v)
 			return fmt.Errorf("protected native start %s (progress uncertain): %w", v.options.ID, nativeErr)
 		}
@@ -953,6 +979,25 @@ func (p *protectedPair) startWithNativeCompletion(ctx context.Context, v *protec
 			defer cancel()
 		}
 		regions, err := v.vm.SharedMemoryRegions(ctx)
+		if p.regions != nil {
+			if err != nil {
+				p.markStartupUnknown(v)
+				return err
+			}
+			gpa, err = p.regions.ObserveStartup(v == &p.workload, v.options.SharedMemoryRegions, regions, false)
+			if err != nil {
+				return err
+			}
+			v.region.ProtectedSharedBackingMode = hcsschema.ProtectedSharedBackingBootstrap
+			if v == &p.workload {
+				v.region.ProtectedSharedBackingMode = hcsschema.ProtectedSharedBackingImport
+			}
+			v.region.ProtectedSharedLeaseId = p.regions.LinkDiagnostics().LeaseID
+			p.admissionSealed = p.regions.AdmissionReady()
+			observed = true
+			p.watch(v)
+			return nil
+		}
 		if err != nil || len(regions) != 1 || regions[0].SectionName != v.region.SectionName {
 			p.backing.MarkUnknown()
 			return errors.Join(err, fmt.Errorf("protected %s missing exact startup region", v.options.ID))
@@ -970,9 +1015,13 @@ func (p *protectedPair) startWithNativeCompletion(ctx context.Context, v *protec
 		p.watch(v)
 		return nil
 	})
+	if p.regions != nil && !callbackRan {
+		p.markStartupUnknown(v)
+		err = errors.Join(err, errors.New("paired native Start returned without startup evidence"))
+	}
 	if p.unikraft != nil {
 		if p.fullUnikraft() && err == nil && !observed {
-			p.backing.MarkUnknown()
+			p.markStartupUnknown(v)
 			err = errors.New("protected Unikraft native Start returned without installation evidence")
 		}
 		if observed && v == &p.diode && err != nil && !p.fullUnikraft() {
@@ -986,6 +1035,15 @@ func (p *protectedPair) startWithNativeCompletion(ctx context.Context, v *protec
 		err = errors.Join(err, logErr)
 	}
 	return protectedStartOutcome{called: true, err: err}
+}
+
+// markStartupUnknown retains every lease affected by an unobservable attempt.
+func (p *protectedPair) markStartupUnknown(v *protectedVMAttempt) {
+	if p.regions != nil {
+		p.regions.MarkUnknown(v == &p.workload)
+	} else {
+		p.backing.MarkUnknown()
+	}
 }
 
 // startCancellation preserves the owner's stop cause ahead of startup
@@ -1003,6 +1061,12 @@ func (p *protectedPair) observeFailedStartup(v *protectedVMAttempt) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	regions, err := v.vm.SharedMemoryRegions(ctx)
+	if p.regions != nil {
+		if err == nil {
+			_, _ = p.regions.ObserveStartup(v == &p.workload, v.options.SharedMemoryRegions, regions, true)
+		}
+		return
+	}
 	if err == nil && len(regions) == 1 && regions[0].SectionName == v.region.SectionName {
 		if p.backing.ObserveFailedStartup(regions[0].ProtectedShared) == nil {
 			v.region.ProtectedSharedLeaseId = regions[0].ProtectedShared.LeaseId
@@ -1070,7 +1134,7 @@ func (p *protectedPair) startService(ctx context.Context, v *protectedVMAttempt,
 	command.Context = nil
 	command.Host = contextHost{v.vm, ctx}
 	command.Log = command.Log.WithField("protected_run", p.config.RunID).WithField("vm", v.options.ID)
-	service := &protectedService{done: make(chan struct{})}
+	service := &protectedService{done: make(chan struct{}), joined: make(chan struct{})}
 	p.services = append(p.services, service)
 	if _, err := fmt.Fprintf(p.log, "service run=%s vm=%s command=%s\n",
 		p.config.RunID, v.options.ID, script); err != nil {
@@ -1079,9 +1143,11 @@ func (p *protectedPair) startService(ctx context.Context, v *protectedVMAttempt,
 	if err := command.Start(); err != nil {
 		service.err = err
 		close(service.done)
+		close(service.joined)
 		return fmt.Errorf("protected service create %s uncertain: %w", v.options.ID, err)
 	}
 	go func() {
+		defer close(service.joined)
 		waitErr := command.Process.Wait()
 		if p.ctx.Err() == nil {
 			p.stop(errors.Join(fmt.Errorf("protected service on %s exited unexpectedly", v.options.ID), waitErr))
@@ -1201,9 +1267,18 @@ func (p *protectedPair) sealPartition(role string, mask uint64) (string, error) 
 	return v.vm.ID(), v.vm.SealPartition(ctx, mask)
 }
 
-// completeHandoff configures the live workload and installs owner endpoints
-// before sealing backing admission. Runtime partition seals are separate.
+// completeHandoff configures the live workload and installs owner endpoints.
+// Paired admission is observed at native Start; only legacy admission is
+// sealed here. Runtime partition seals are separate.
 func (p *protectedPair) completeHandoff(ctx context.Context) error {
+	if p.regions != nil {
+		p.nativeMu.Lock()
+		ready := p.admissionSealed
+		p.nativeMu.Unlock()
+		if !ready {
+			return errors.New("paired startup admission was not confirmed")
+		}
+	}
 	if err := p.configure(ctx); err != nil {
 		return err
 	}
@@ -1221,7 +1296,10 @@ func (p *protectedPair) completeHandoff(ctx context.Context) error {
 	if err := p.checkServices(); err != nil {
 		return err
 	}
-	return p.seal(ctx, -1, 0)
+	if p.regions == nil {
+		return p.seal(ctx, -1, 0)
+	}
+	return nil
 }
 
 // protectedDiodeLinkCommand waits inside the foreground dependency process.
@@ -1389,9 +1467,28 @@ func (p *protectedPair) close() error {
 	// Each participant gets an independent allowance. A failed workload stop
 	// must not prevent a diode termination attempt.
 	var nativeErr error
+	drained := make(map[*protectedVMAttempt]bool)
 	for _, v := range []*protectedVMAttempt{&p.workload, &p.diode} {
 		ctx, cancel := context.WithTimeout(context.Background(), protectedCleanupBudget)
-		nativeErr = errors.Join(nativeErr, terminateProtectedVM(ctx, v))
+		err := terminateProtectedVM(ctx, v)
+		drained[v] = err == nil
+		nativeErr = errors.Join(nativeErr, err)
+		cancel()
+	}
+	if p.regions != nil {
+		// Native exits unblock the startup callbacks and their GCS borrowers.
+		// Do not retain nativeMu while waiting for the startup owner to return.
+		p.nativeMu.Unlock()
+		nativeLocked = false
+		ctx, cancel := context.WithTimeout(context.Background(), protectedCleanupBudget)
+		select {
+		case <-p.startupDone:
+			borrowErr := p.drainPairedBorrowers(ctx)
+			nativeErr = errors.Join(nativeErr, borrowErr,
+				p.regions.Retire(borrowErr == nil && drained[&p.diode], borrowErr == nil && drained[&p.workload], protectedCleanupBudget))
+		case <-ctx.Done():
+			nativeErr = errors.Join(nativeErr, ctx.Err())
+		}
 		cancel()
 	}
 	// Actual exits permit the attempt; native participant/progress checks still
@@ -1421,8 +1518,10 @@ func (p *protectedPair) close() error {
 	protectedOwners.Unlock()
 	// Native authority is finished. Release its lock before publication or any
 	// ordinary cleanup can start waiting for guest/process/output borrowers.
-	p.nativeMu.Unlock()
-	nativeLocked = false
+	if nativeLocked {
+		p.nativeMu.Unlock()
+		nativeLocked = false
+	}
 	receiptErr := p.publishReceipt()
 	// Startup may still publish GCS/listener/output state or await a guest RPC.
 	// Defer ordinary closure until those publishers return, without delaying
@@ -1440,6 +1539,37 @@ func (p *protectedPair) close() error {
 		return fmt.Errorf("protected backing released, but cleanup receipt publication failed: %w", receiptErr)
 	}
 	return nil
+}
+
+// drainPairedBorrowers joins live shell, service and timesync work after the
+// startup owner has returned. A timeout retains the native backing owners.
+func (p *protectedPair) drainPairedBorrowers(ctx context.Context) error {
+	var result error
+	if shells, ok := p.pair.interactiveCloser.(*ShellServer); ok {
+		if err := shells.CloseAndWait(ctx); err != nil {
+			result = errors.Join(result, err)
+		} else {
+			p.pair.interactiveCloser = nil
+		}
+	}
+	for _, service := range p.services {
+		select {
+		case <-service.joined:
+		case <-ctx.Done():
+			result = errors.Join(result, fmt.Errorf("protected foreground service not joined: %w", ctx.Err()))
+		}
+	}
+	if p.timesync != nil {
+		if joined, err := p.timesync.joinWithContext(ctx); !joined {
+			result = errors.Join(result, err)
+		} else {
+			if err != nil {
+				log.G(ctx).WithError(err).Warn("protected timesync exited with an error")
+			}
+			p.timesync = nil
+		}
+	}
+	return result
 }
 
 // cleanup retires ordinary handles and prepared files after native release and

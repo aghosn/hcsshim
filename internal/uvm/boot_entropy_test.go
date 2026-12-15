@@ -11,7 +11,8 @@ import (
 )
 
 // protectedEntropyTestVM creates the minimum selected workload shape needed to
-// exercise pre-Start entropy ownership without native HCS.
+// exercise pre-Start entropy ownership without native HCS. Its endpoint binds
+// the protected link so the successful cases select only that workload.
 func protectedEntropyTestVM(listener *relayTestListener) *UtilityVM {
 	return &UtilityVM{
 		id:              "workload",
@@ -25,7 +26,8 @@ func protectedEntropyTestVM(listener *relayTestListener) *UtilityVM {
 				ProtectedSharedBackingMode: hcsschema.ProtectedSharedBackingImport,
 			}},
 			SiblingCommunicationEndpoints: []hcsschema.SiblingCommunicationEndpoint{{
-				Role: hcsschema.SiblingCommunicationEndpointRoleWorkload,
+				Role:                    hcsschema.SiblingCommunicationEndpointRoleWorkload,
+				SharedMemorySectionName: "protected-shape",
 			}},
 		},
 	}

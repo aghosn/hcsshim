@@ -75,12 +75,11 @@ func (uvm *UtilityVM) DisableBootEntropy(ctx context.Context) error {
 		return errors.New("boot entropy cannot be disabled after Start")
 	}
 	opts, ok := uvm.createOpts.(*OptionsLCOW)
-	if !ok || uvm.operatingSystem != "linux" || opts.ConfidentialLCOWOptions == nil || !opts.SiblingRoot ||
-		len(opts.SharedMemoryRegions) != 1 ||
-		ValidateProtectedSharedRegion(opts.SharedMemoryRegions[0]) != nil ||
-		opts.SharedMemoryRegions[0].ProtectedSharedBackingMode != hcsschema.ProtectedSharedBackingImport ||
-		len(opts.SiblingCommunicationEndpoints) != 1 ||
-		opts.SiblingCommunicationEndpoints[0].Role != hcsschema.SiblingCommunicationEndpointRoleWorkload {
+	if !ok || uvm.operatingSystem != "linux" || opts.ConfidentialLCOWOptions == nil {
+		return errors.New("boot entropy disablement requires a protected sibling-root workload")
+	}
+	link := protectedWorkloadLink(opts)
+	if link == nil || ValidateProtectedSharedRegion(*link) != nil {
 		return errors.New("boot entropy disablement requires a protected sibling-root workload")
 	}
 	if uvm.entropyListener == nil {

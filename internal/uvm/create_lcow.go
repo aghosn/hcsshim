@@ -416,10 +416,12 @@ func makeLCOWVMGSBootDoc(ctx context.Context, opts *OptionsLCOW, uvm *UtilityVM,
 	}
 	var applianceServices map[string]hcsschema.HvSocketServiceConfig
 	if opts.Appliance != nil {
-		if opts.Appliance.ProtectedServices && (!opts.Appliance.NativeStorageControl ||
-			len(opts.SharedMemoryRegions) != 1 ||
-			opts.SharedMemoryRegions[0].ProtectedSharedBackingMode != hcsschema.ProtectedSharedBackingBootstrap) {
-			return nil, errors.New("protected appliance services require native storage and a Bootstrap region")
+		if opts.Appliance.ProtectedServices {
+			link := protectedEndpointRegion(opts, hcsschema.SiblingCommunicationEndpointRoleBackend)
+			if !opts.Appliance.NativeStorageControl || link == nil ||
+				link.ProtectedSharedBackingMode != hcsschema.ProtectedSharedBackingBootstrap {
+				return nil, errors.New("protected appliance services require native storage and a protected Bootstrap link")
+			}
 		}
 		if opts.Appliance.NativeStorageControl {
 			applianceServices, err = opts.Appliance.serviceTable()
@@ -574,8 +576,13 @@ func validateWorkloadVmbusNoRpOptions(ctx context.Context, opts *OptionsLCOW) er
 	if !opts.WorkloadVmbusNoRp {
 		return nil
 	}
+	link := protectedWorkloadLink(opts)
 	if opts.Options == nil || opts.ConfidentialLCOWOptions == nil ||
-		opts.ConfidentialCommonOptions == nil || opts.TimesyncRelayID == nil ||
+		opts.ConfidentialCommonOptions == nil || link == nil || opts.TimesyncRelayID == nil ||
+		!opts.SecurityPolicyEnabled || !opts.DmVerityMode || opts.GuestStateFilePath == "" ||
+		!opts.UseGuestConnection || opts.DisableTimeSyncService ||
+		opts.HclEnabled == nil || *opts.HclEnabled || opts.AllowOvercommit ||
+		opts.EnableDeferredCommit || opts.PreferredRootFSType != PreferredRootFSTypeNA ||
 		opts.SCSIControllerCount == 0 || len(opts.AssignedDevices) != 0 {
 		return errors.New("WorkloadVmbusNoRp requires the protected-owned mediated SNP VMGS workload")
 	}
@@ -584,11 +591,6 @@ func validateWorkloadVmbusNoRpOptions(ctx context.Context, opts *OptionsLCOW) er
 	}
 	if err := VerifyOptions(ctx, opts); err != nil {
 		return fmt.Errorf("WorkloadVmbusNoRp: %w", err)
-	}
-	region := opts.SharedMemoryRegions[0]
-	if !region.ProtectedShared ||
-		opts.SiblingCommunicationEndpoints[0].SharedMemorySectionName != region.SectionName {
-		return errors.New("WorkloadVmbusNoRp requires the workload endpoint's matching protected Import region")
 	}
 	return nil
 }
@@ -602,16 +604,16 @@ func validateTimesyncRelayOptions(opts *OptionsLCOW) error {
 	if *opts.TimesyncRelayID == (guid.GUID{}) {
 		return errors.New("timesync relay requires a nonzero GUID")
 	}
+	link := protectedWorkloadLink(opts)
 	if opts.Appliance != nil || opts.ConfidentialLCOWOptions == nil ||
 		opts.ConfidentialCommonOptions == nil || !opts.SecurityPolicyEnabled ||
 		!opts.DmVerityMode || !opts.SiblingRoot || opts.GuestStateFilePath == "" ||
 		!opts.UseGuestConnection || opts.DisableTimeSyncService ||
 		opts.HclEnabled == nil || *opts.HclEnabled || opts.AllowOvercommit ||
 		opts.EnableDeferredCommit || opts.PreferredRootFSType != PreferredRootFSTypeNA ||
-		len(opts.SharedMemoryRegions) != 1 || len(opts.ProtectedSharedResources) != 1 ||
-		opts.SharedMemoryRegions[0].ProtectedSharedBackingMode != hcsschema.ProtectedSharedBackingImport ||
-		len(opts.SiblingCommunicationEndpoints) != 1 ||
-		opts.SiblingCommunicationEndpoints[0].Role != hcsschema.SiblingCommunicationEndpointRoleWorkload {
+		link == nil || len(opts.SharedMemoryRegions) != len(opts.ProtectedSharedResources) ||
+		(link.ProtectedSharedPurpose == "" && len(opts.SharedMemoryRegions) != 1) ||
+		(link.ProtectedSharedPurpose != "" && len(opts.SharedMemoryRegions) != 2) {
 		return errors.New("timesync relay requires the protected-owned SNP VMGS workload")
 	}
 	return nil
@@ -622,7 +624,7 @@ func applyLCOWVMGSStorage(doc *hcsschema.ComputeSystem, opts *OptionsLCOW, uvm *
 		doc.VirtualMachine.Devices.Scsi = maps.Clone(opts.Appliance.SCSI)
 		return
 	}
-	if opts.SiblingRoot && len(opts.SharedMemoryRegions) == 1 && opts.SharedMemoryRegions[0].ProtectedShared {
+	if protectedWorkloadLink(opts) != nil {
 		// Keep logical SCSI capacity for ConfigureSiblingStorage, but do not
 		// offer empty RP controllers to the protected workload.
 		return

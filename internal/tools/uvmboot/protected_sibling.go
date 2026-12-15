@@ -19,7 +19,9 @@ import (
 	hcsschema "github.com/Microsoft/hcsshim/internal/hcs/schema2"
 	hcsv2 "github.com/Microsoft/hcsshim/internal/hcs/v2"
 	"github.com/Microsoft/hcsshim/internal/protocol/guestrequest"
+	"github.com/Microsoft/hcsshim/internal/protocol/guestresource"
 	"github.com/Microsoft/hcsshim/internal/sibling"
+	"github.com/Microsoft/hcsshim/internal/timeout"
 	"github.com/Microsoft/hcsshim/internal/uvm"
 	"github.com/Microsoft/hcsshim/internal/vm/vmutils"
 )
@@ -73,6 +75,7 @@ type protectedSiblingService struct {
 type protectedSiblingPair struct {
 	profile        protectedSiblingProfile
 	memory         *sibling.ProtectedBacking
+	regions        *sibling.ProtectedPairRegions
 	workers        []*protectedSiblingVM
 	cpuGroups      *cpuGroupAssignments
 	uplinkClose    func() error
@@ -90,8 +93,10 @@ type protectedSiblingPair struct {
 	controlReady   bool       // Published under forwardMu after all selected startup seals.
 	run            string
 	seals          [2]protectedPartitionSeal
+	retainProcess  bool // Paired cleanup could not safely release all owners.
 	// stop cancels forward work only; mediated dependencies drain separately.
 	mediated *protectedSiblingDependencies
+	timesync *sibling.LinuxTimesyncRelay
 }
 
 // setupBudget selects runProtectedSibling's outer startup allowance; legacy
@@ -311,6 +316,9 @@ func classifyProtectedSiblingProfile(c *launchOptions) (protectedSiblingProfile,
 	if profile == protectedSiblingMediatedRoot && size != protectedCombinedBytes {
 		return profile, errors.New("protected mediated root requires 32 MiB (8192 pages)")
 	}
+	if profile == protectedSiblingMediatedRoot && c.isSet(workloadPartitionSealMaskArgName) {
+		return profile, errors.New("paired workload partition sealing is selected by measured boot, not a host startup mask")
+	}
 	return profile, nil
 }
 
@@ -342,7 +350,8 @@ func preflightProtectedSiblingProfile(c *launchOptions) (protectedSiblingProfile
 		if _, err := loadSiblingStoragePlan(c); err != nil {
 			return profile, err
 		}
-		paths = append(paths, filepath.Join(filepath.Dir(module), "diode_storvsp.ko"))
+		paths = append(paths, filepath.Join(filepath.Dir(module), "diode_storvsp.ko"),
+			filepath.Join(filepath.Dir(module), "diode_timesyncvsp.ko"))
 		for i := 0; i < 2; i++ {
 			options, err := createLCOWOptions(context.Background(), c, fmt.Sprintf("uvmboot-%d", i))
 			if err != nil {
@@ -493,6 +502,14 @@ func runProtectedSibling(c *launchOptions) (resultErr error) {
 			resultErr = errors.Join(resultErr, fmt.Errorf("partition outcomes run=%s: diode=%s workload=%s; independent calls, no rollback",
 				p.run, p.seals[0].state, p.seals[1].state))
 		}
+		if p.retainProcess {
+			// Returning to main would exit and close the retained capabilities.
+			// A repeated normal stop cannot authorize that or replay cleanup.
+			fmt.Fprintln(os.Stderr, resultErr)
+			for {
+				time.Sleep(time.Hour)
+			}
+		}
 	}()
 	lps, err := parseCPUGroupLPs(c.CPUGroupLPs)
 	if err != nil {
@@ -552,7 +569,20 @@ func runProtectedSibling(c *launchOptions) (resultErr error) {
 		}
 		v.bundleOwned = true
 	}
-	p.memory, err = sibling.NewProtectedBacking("uvmboot-protected-"+group.String(), c.SharedMemorySize)
+	name := "uvmboot-protected-" + group.String()
+	var link string
+	if profile == protectedSiblingMediatedRoot {
+		p.regions = &sibling.ProtectedPairRegions{}
+		err = p.regions.Acquire(name)
+		if err == nil {
+			link = p.regions.LinkSectionName()
+		}
+	} else {
+		p.memory, err = sibling.NewProtectedBacking(name, c.SharedMemorySize)
+		if err == nil {
+			link = p.memory.SectionName()
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -568,8 +598,15 @@ func runProtectedSibling(c *launchOptions) (resultErr error) {
 		if err != nil {
 			return err
 		}
-		endpoint.SharedMemorySectionName = p.memory.SectionName()
+		endpoint.SharedMemorySectionName = link
 		v.options.SiblingCommunicationEndpoints = []hcsschema.SiblingCommunicationEndpoint{endpoint}
+		if p.regions != nil {
+			if v.role == workloadRole {
+				v.options.TimesyncRelayID = &group
+			} else {
+				v.options.ExtraVSockPorts = append(v.options.ExtraVSockPorts, guestresource.GCSRelayLogPort)
+			}
+		}
 	}
 	setupCtx, stopSetup := context.WithTimeout(ctx, p.setupBudget())
 	defer stopSetup()
@@ -656,17 +693,22 @@ func runProtectedSibling(c *launchOptions) (resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return context.Cause(ctx)
 	}
-	// Acquire all listeners before publishing readiness or closing admission.
-	// A competing pipe owner fails before these irreversible controls. Stop
-	// and accept errors immediately cancel setup/pause through the same gate.
+	// Acquire all listeners before readiness. Only the diagnostic path still
+	// closes backing admission here; paired admission closed in native Start.
 	p.shells, err = newProtectedSiblingShellServer(p.ctx, controlSession, p.workers, p.stop, p.sealPartition)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("protected sibling: checked network ready at %s; sealing backing lease=%d pages=%d once\n",
-		time.Now().UTC().Format(time.RFC3339Nano), p.memory.Diagnostics().LeaseID, p.memory.Diagnostics().PageCount)
-	if err := p.memory.SealAdmission(setupCtx); err != nil {
-		return err
+	if p.regions != nil {
+		if !p.regions.AdmissionReady() {
+			return errors.New("paired startup admission was not confirmed")
+		}
+	} else {
+		fmt.Printf("protected sibling: checked network ready at %s; sealing backing lease=%d pages=%d once\n",
+			time.Now().UTC().Format(time.RFC3339Nano), p.memory.Diagnostics().LeaseID, p.memory.Diagnostics().PageCount)
+		if err := p.memory.SealAdmission(setupCtx); err != nil {
+			return err
+		}
 	}
 	stopSetup()
 	if prefix := c.PartitionSealPausePrefix; prefix != "" {
@@ -703,23 +745,73 @@ func (p *protectedSiblingPair) create(ctx context.Context, v *protectedSiblingVM
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	region, err := p.memory.Region(v.region.ProtectedSharedBackingMode)
-	if err != nil {
-		return err
+	workload := v.role == workloadRole
+	var err error
+	if p.regions != nil {
+		v.options.WorkloadVmbusNoRp = workload
+		v.options.SharedMemoryRegions, v.options.ProtectedSharedResources, err = p.regions.Settings(workload)
+		if err != nil {
+			return err
+		}
+		p.regions.MarkCreateAttempt(workload)
+	} else {
+		region, err := p.memory.Region(v.region.ProtectedSharedBackingMode)
+		if err != nil {
+			return err
+		}
+		v.region = region
+		v.options.SharedMemoryRegions = []hcsschema.SharedMemoryRegion{v.region}
+		v.options.ProtectedSharedResources = []hcsv2.OperationResource{p.memory.Resource()}
+		p.memory.MarkCreateAttempt()
 	}
-	v.region = region
-	v.options.SharedMemoryRegions = []hcsschema.SharedMemoryRegion{v.region}
-	v.options.ProtectedSharedResources = []hcsv2.OperationResource{p.memory.Resource()}
 	// Native Start auto-initializes. Deny content/release BEFORE even Create,
 	// including failure paths where a returned VM/receipt becomes unavailable.
-	p.memory.MarkCreateAttempt()
 	v.attempted = true
 	v.vm, err = uvm.CreateLCOW(ctx, v.options)
 	if err != nil {
-		p.memory.MarkUnknown()
+		if p.regions != nil {
+			p.regions.MarkUnknown(workload)
+		} else {
+			p.memory.MarkUnknown()
+		}
 		return fmt.Errorf("protected %s create (native ownership unobservable): %w", v.options.ID, err)
 	}
 	return nil
+}
+
+// startPaired observes native Install and startup seal receipts before GCS
+// bootstrap can delay or fail. It does not submit any backing operation.
+func (p *protectedSiblingPair) startPaired(ctx context.Context, v *protectedSiblingVM) error {
+	budget := p.gcsTimeout(v.role)
+	if budget == 0 {
+		budget = timeout.GCSConnectionTimeout
+	}
+	workload := v.role == workloadRole
+	callbackRan := false
+	err := v.vm.StartWithNativeStartCompletion(ctx, budget, func(ctx context.Context, nativeErr error) error {
+		callbackRan = true
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		receipts, queryErr := v.vm.SharedMemoryRegions(ctx)
+		if queryErr != nil {
+			p.regions.MarkUnknown(workload)
+			return errors.Join(nativeErr, queryErr)
+		}
+		gpa, receiptErr := p.regions.ObserveStartup(workload, v.options.SharedMemoryRegions, receipts, nativeErr != nil)
+		if err := errors.Join(nativeErr, receiptErr); err != nil {
+			return err
+		}
+		v.started = true
+		p.watch(v)
+		fmt.Printf("protected sibling: vm=%s role=%s link lease=%d byte_gpa=%#x startup receipts confirmed\n",
+			v.options.ID, v.role, p.regions.LinkDiagnostics().LeaseID, gpa)
+		return nil
+	})
+	if !callbackRan {
+		p.regions.MarkUnknown(workload)
+		return errors.Join(err, errors.New("paired native Start returned without startup evidence"))
+	}
+	return err
 }
 
 // startCreated starts the retained attempt and validates the real receipt/GPA.
@@ -728,6 +820,9 @@ func (p *protectedSiblingPair) create(ctx context.Context, v *protectedSiblingVM
 func (p *protectedSiblingPair) startCreated(ctx context.Context, v *protectedSiblingVM) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if p.regions != nil {
+		return p.startPaired(ctx, v)
 	}
 	var startErr error
 	if connectionTimeout := p.gcsTimeout(v.role); connectionTimeout != 0 {
@@ -778,7 +873,17 @@ func (p *protectedSiblingPair) bootstrapMediated(ctx context.Context, c *launchO
 		// create retains the workload bundle and its Import attempt.
 		create: func(ctx context.Context) error { return p.create(ctx, workload) },
 		// configure replaces the direct listener before the first workload Start.
-		configure: func(context.Context) error { return workload.vm.ConfigureGCSRelay(diode.vm) },
+		configure: func(ctx context.Context) error {
+			if err := workload.vm.ConfigureGCSRelay(diode.vm); err != nil {
+				return err
+			}
+			if workload.options.ForwardStdout || workload.options.ForwardStderr {
+				if err := workload.vm.ConfigureGCSLogRelay(diode.vm); err != nil {
+					return err
+				}
+			}
+			return workload.vm.DisableBootEntropy(ctx)
+		},
 		// attach acquires only the workload-owned root copy, retaining failures.
 		attach: func(ctx context.Context) error { return p.prepareMediatedRoot(ctx, c, plan) },
 		// stageDiode runs once, before the early service can use its tools.
@@ -788,12 +893,29 @@ func (p *protectedSiblingPair) bootstrapMediated(ctx context.Context, c *launchO
 		startServer: func(context.Context) error {
 			return p.startService(diode, "exec /run/dtb-exec/ahv-guest-ctl boot-server")
 		},
-		// startDependencies creates the owned foreground service without peer waits.
-		startDependencies: func(ctx context.Context) error { return p.mediated.start(ctx) },
+		// Both foreground providers start before native workload Start without
+		// waiting for sibling offers or the Windows timesync pipe.
+		startDependencies: func(ctx context.Context) error {
+			if err := p.mediated.start(ctx); err != nil {
+				return err
+			}
+			var err error
+			p.timesync, err = sibling.StartLinuxTimesyncRelay(ctx, p.ctx, p.stop, diode.vm,
+				*workload.options.TimesyncRelayID, protectedSiblingTimesyncReadyPath, os.Stderr)
+			return err
+		},
 		// startWorkload allows native offers while the diode service awaits its peer.
 		startWorkload: func(ctx context.Context) error { return p.startCreated(ctx, workload) },
 		// ready is additional to the actual Import receipt and GCS handshake.
-		ready: func(ctx context.Context) error { return p.mediated.waitReady(ctx) },
+		ready: func(ctx context.Context) error {
+			if err := p.mediated.waitReady(ctx); err != nil {
+				return err
+			}
+			return p.timesync.WaitReady(ctx, func(ctx context.Context) error {
+				return protectedSiblingGuest(ctx, diode,
+					`until [ -f `+protectedSiblingTimesyncReadyPath+` ]; do sleep 0.1; done`)
+			})
+		},
 		// stageWorkload uses only its now-connected relayed GCS, never the diode tmpfs.
 		stageWorkload: func(ctx context.Context) error { return stageProtectedSiblingTools(ctx, c, workload) },
 	})
@@ -848,9 +970,13 @@ func (p *protectedSiblingPair) prepareMediatedRoot(ctx context.Context, c *launc
 	if err := diode.vm.Share(ctx, storage, "/run/diode-storage-module", true); err != nil {
 		return err
 	}
+	timesyncModule := filepath.Join(filepath.Dir(module), "diode_timesyncvsp.ko")
+	if err := diode.vm.Share(ctx, timesyncModule, "/run/diode-timesync-module", true); err != nil {
+		return err
+	}
 	command, ready, err := protectedSiblingRelayCommands(p.run,
 		"/run/sibling-bus-module/"+filepath.Base(module), "/run/diode-storage-module/diode_storvsp.ko",
-		owned, []siblingStorageBackendReport{report})
+		"/run/diode-timesync-module/diode_timesyncvsp.ko", owned, []siblingStorageBackendReport{report})
 	if err != nil {
 		return err
 	}
@@ -1169,6 +1295,7 @@ func (p *protectedSiblingPair) cleanup() error {
 		}
 	}
 	if p.profile == protectedSiblingMediatedRoot {
+		var diodeDrained, workloadDrained, forwardDrained, dependenciesDrained bool
 		drained, err := protectedSiblingDrain(ctx, protectedSiblingDrainOps{
 			// Join borrowers while their relay/provider paths remain live.
 			joinForward: func(ctx context.Context) error {
@@ -1176,7 +1303,9 @@ func (p *protectedSiblingPair) cleanup() error {
 				if p.shells != nil {
 					err = p.shells.CloseAndWait(ctx)
 				}
-				return errors.Join(err, p.joinServices(ctx))
+				err = errors.Join(err, p.joinServices(ctx))
+				forwardDrained = err == nil
+				return err
 			},
 			// Expected EOF must be marked before terminating its workload peer.
 			beginClosing: func() {
@@ -1185,23 +1314,52 @@ func (p *protectedSiblingPair) cleanup() error {
 				}
 			},
 			// Native termination retains the workload and bundle, without Remove.
-			terminateWorkload: func(ctx context.Context) (bool, error) {
-				return p.terminateRole(ctx, workloadRole)
+			terminateWorkload: func(context.Context) (bool, error) {
+				ctx, cancel := context.WithTimeout(context.Background(), protectedCleanupBudget)
+				defer cancel()
+				ok, err := p.terminateRole(ctx, workloadRole)
+				workloadDrained = ok
+				return ok, err
 			},
 			// No disk release is authorized by unjoined forward borrowers.
 			drainDependencies: func(ctx context.Context, workloadDrained bool) error {
 				if p.mediated == nil {
+					dependenciesDrained = true
 					return nil
 				}
-				return p.mediated.drain(ctx, workloadDrained)
+				err := p.mediated.drain(ctx, workloadDrained)
+				dependenciesDrained = err == nil
+				return err
 			},
 			// Always try diode native termination, even after dependency failure.
-			terminateDiode: func(ctx context.Context) (bool, error) {
-				return p.terminateRole(ctx, diodeRole)
+			terminateDiode: func(context.Context) (bool, error) {
+				ctx, cancel := context.WithTimeout(context.Background(), protectedCleanupBudget)
+				defer cancel()
+				ok, err := p.terminateRole(ctx, diodeRole)
+				diodeDrained = ok
+				return ok, err
 			},
 		})
 		result = errors.Join(result, err)
 		safe = safe && drained
+		if p.regions != nil {
+			borrowersDrained := forwardDrained && dependenciesDrained
+			if p.timesync != nil {
+				timeCtx, cancel := context.WithTimeout(context.Background(), protectedCleanupBudget)
+				joined, err := p.timesync.Drain(timeCtx)
+				cancel()
+				if !joined {
+					borrowersDrained = false
+					safe = false
+					result = errors.Join(result, err)
+				} else if err != nil {
+					fmt.Fprintf(os.Stderr, "protected sibling timesync exited: %v\n", err)
+				}
+			}
+			retireErr := p.regions.Retire(diodeDrained && borrowersDrained, workloadDrained && borrowersDrained, protectedCleanupBudget)
+			result = errors.Join(result, retireErr)
+			safe = safe && retireErr == nil
+		}
 		// Provider I/O and every participant must be drained before changing
 		// protected mapping/backing state. Reclaim still uses its native gate.
 		if safe && m != nil && m.Diagnostics().InitializedPages != 0 {
@@ -1266,15 +1424,19 @@ func (p *protectedSiblingPair) cleanup() error {
 				safe = false
 			}
 		}
-		if safe {
-			for _, v := range p.workers {
-				if v.vm != nil && v.drained {
-					if err := v.vm.CloseCtx(ctx); err != nil {
-						result = errors.Join(result, fmt.Errorf("%s close after reclaim: %w", v.options.ID, err))
-						safe = false
-					} else {
-						v.closed = true
-					}
+	}
+	if safe {
+		for _, v := range p.workers {
+			if v.vm != nil && v.drained {
+				closeVM := v.vm.CloseCtx
+				if p.regions != nil {
+					closeVM = v.vm.CloseAfterNativeExit
+				}
+				if err := closeVM(ctx); err != nil {
+					result = errors.Join(result, fmt.Errorf("%s close after reclaim: %w", v.options.ID, err))
+					safe = false
+				} else {
+					v.closed = true
 				}
 			}
 		}
@@ -1301,10 +1463,11 @@ func (p *protectedSiblingPair) cleanup() error {
 		}
 	}
 	if !safe {
+		p.retainProcess = p.regions != nil
 		protectedSiblingRetained.Lock()
 		protectedSiblingRetained.pairs = append(protectedSiblingRetained.pairs, p)
 		protectedSiblingRetained.Unlock()
-		result = errors.Join(result, errors.New("protected pair not fully released; retained references last only until launcher exit"))
+		result = errors.Join(result, errors.New("protected pair not fully released; retain the launcher and prepared inputs for manual recovery"))
 		if m != nil {
 			history := m.Diagnostics()
 			result = errors.Join(result, fmt.Errorf("retained protected history: lease=%d initialized=%d sealed=%d teardown=%d reclaimed=%d zero-verified-bytes=%d unknown=%t",
@@ -1315,6 +1478,8 @@ func (p *protectedSiblingPair) cleanup() error {
 		history := m.Diagnostics()
 		fmt.Printf("protected sibling cleanup: lease=%d reclaimed=%d zero-verified-bytes=%d resources released\n",
 			history.LeaseID, history.ReclaimedPages, history.ZeroVerifiedBytes)
+	} else if p.regions != nil && p.regions.LinkDiagnostics().CreateAttempted {
+		fmt.Println("protected sibling cleanup: all three protected backings reclaimed, zero verified and released")
 	}
 	return errors.Join(result, ctx.Err())
 }
@@ -1334,7 +1499,7 @@ func (p *protectedSiblingPair) terminateRole(ctx context.Context, role string) (
 			return true, nil
 		}
 		terminateErr := v.vm.Terminate(ctx)
-		waitErr := v.vm.WaitCtx(ctx)
+		waitErr := v.vm.WaitNativeExit(ctx)
 		if waitErr == nil {
 			v.drained = true
 		}

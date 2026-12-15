@@ -590,6 +590,7 @@ func TestProtectedRelayDrainAndReleaseFailuresRetainRoot(t *testing.T) {
 // TestProtectedRelayForegroundCommand checks relevant T6 contracts without guest
 // execution: fresh exclusive paths, guarded peer discovery, actual RP identity,
 // read-only provider before foreground relay, and no workload-IP/GCS dependency.
+// The staged time module represents the paired launch's separate provider.
 func TestProtectedRelayForegroundCommand(t *testing.T) {
 	plan := storageTestPlan(t)
 	plan.Disks = plan.Disks[:1]
@@ -598,12 +599,13 @@ func TestProtectedRelayForegroundCommand(t *testing.T) {
 		ControllerID: guestrequest.ScsiControllerGuids[0], LUN: 7,
 	}}
 	bus, storage := "/run/staged bus/sibling_bus.ko", "/run/storage/diode_storvsp.ko"
-	command, ready, err := protectedSiblingRelayCommands("pair fixture", bus, storage, plan, reports)
+	timesync := "/run/time/diode_timesyncvsp.ko"
+	command, ready, err := protectedSiblingRelayCommands("pair fixture", bus, storage, timesync, plan, reports)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	other, otherReady, err := protectedSiblingRelayCommands("pair fixture", bus, storage, plan, reports)
+	other, otherReady, err := protectedSiblingRelayCommands("pair fixture", bus, storage, timesync, plan, reports)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -636,7 +638,7 @@ func TestProtectedRelayForegroundCommand(t *testing.T) {
 		t.Fatal("relay readiness lacks explicit fresh-path observation/failure")
 	}
 	reports[0].ReadOnly = false
-	if _, _, err := protectedSiblingRelayCommands("pair fixture", bus, storage, plan, reports); err == nil {
+	if _, _, err := protectedSiblingRelayCommands("pair fixture", bus, storage, timesync, plan, reports); err == nil {
 		t.Fatal("accepted writable root provider")
 	}
 }
