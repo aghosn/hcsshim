@@ -85,6 +85,7 @@ type protectedSiblingPair struct {
 	stopWatch      context.CancelFunc
 	watchers       sync.WaitGroup
 	services       []*protectedSiblingService
+	evidence       []*sibling.EvidenceListener
 	shells         *sibling.ShellServer
 	controlSession *sibling.ControlSession
 	parent         context.Context
@@ -401,11 +402,9 @@ func validateProtectedSiblingCLI(c *launchOptions) error {
 // workload's relay, and exports its owned bundle root from the diode. Early
 // diode services overlap workload native Start/GCS handshake; both the actual
 // Import receipt and explicit relay readiness precede networking and seals.
-// Tools/shares are staged once per role; only the diode receives the host-staged
-// AHV collector. Its pair-owned boot-server starts before workload Start and
-// waits for CID4 independently. The verified workload root already contains the
-// client. The marked image requires its complete batch before original init/GCS;
-// the unmarked image permits an explicit one-shot fetch after boot for debugging.
+// The diode starts its local evidence listener from staged tools. The workload
+// starts its own from the measured root after GCS initialization. Readiness
+// observes both local binds, never an exchange with either peer.
 // Forward cancellation preserves dependencies through workload termination,
 // relay/provider drainage and root unplug; the workload bundle survives until
 // that attachment is released. Only then may native backing reclaim and owner
@@ -897,8 +896,8 @@ func (p *protectedSiblingPair) bootstrapMediated(ctx context.Context, c *launchO
 		stageDiode: func(ctx context.Context) error { return stageProtectedSiblingTools(ctx, c, diode) },
 		// startServer creates a separate foreground owner, never a peer/socket
 		// readiness wait or a command hidden behind the relay's terminal exec.
-		startServer: func(context.Context) error {
-			return p.startService(diode, "exec /run/dtb-exec/ahv-guest-ctl boot-server")
+		startServer: func(ctx context.Context) error {
+			return p.startEvidence(ctx, diode, "/run/dtb-exec/ahv-guest-ctl")
 		},
 		// Both foreground providers start before native workload Start without
 		// waiting for sibling offers or the Windows timesync pipe.
@@ -911,10 +910,20 @@ func (p *protectedSiblingPair) bootstrapMediated(ctx context.Context, c *launchO
 				*workload.options.TimesyncRelayID, protectedSiblingTimesyncReadyPath, os.Stderr)
 			return err
 		},
-		// startWorkload allows native offers while the diode service awaits its peer.
-		startWorkload: func(ctx context.Context) error { return p.startCreated(ctx, workload) },
+		// Start returns after GCS initialization; use only the measured tool.
+		startWorkload: func(ctx context.Context) error {
+			if err := p.startCreated(ctx, workload); err != nil {
+				return err
+			}
+			return p.startEvidence(ctx, workload, "/usr/bin/ahv-guest-ctl")
+		},
 		// ready is additional to the actual Import receipt and GCS handshake.
 		ready: func(ctx context.Context) error {
+			for _, listener := range p.evidence {
+				if err := listener.WaitReady(ctx); err != nil {
+					return err
+				}
+			}
 			if err := p.mediated.waitReady(ctx); err != nil {
 				return err
 			}
@@ -1049,7 +1058,7 @@ func protectedSiblingGuest(ctx context.Context, v *protectedSiblingVM, command s
 // shares and checks copying/chmod into executable tmpfs. Missing demo/filter
 // tools fail instead of silently degrading the interactive experiment. The AHV
 // collector is delivered only to the diode; staging itself never collects.
-// The workload boot client is already in its verified root, not delivered here.
+// The workload evidence tool is already in its verified root, not delivered here.
 // Shares stay VM-owned; no independent boot stack or guest harness is created.
 func stageProtectedSiblingTools(ctx context.Context, c *launchOptions, v *protectedSiblingVM) error {
 	module := c.SiblingBusGuestModule
@@ -1191,14 +1200,18 @@ func (p *protectedSiblingPair) checkSockets(ctx context.Context) error {
 	return result
 }
 
-// startService gives a long-lived guest server the pair's lifetime context,
-// separate from bounded setup. cleanup observes Wait within its own deadline,
-// retaining the process/owner if unavailable; any premature exit cancels the
-// experiment. Creation is not socket readiness: the boot-server may still await
-// the peer while workload native boot proceeds; root/relay readiness is separate.
-// service.done is published only after creation and, on success, command-owned
-// cancellation/stdio callbacks and Process.Close have completed;
-// an in-flight native/GCS call can delay it beyond the cleanup budget.
+// startEvidence retains a local binder before dispatch and routes unexpected
+// process exit into the pair lifetime, independently of peer connections.
+func (p *protectedSiblingPair) startEvidence(ctx context.Context, v *protectedSiblingVM, tool string) error {
+	listener := sibling.NewEvidenceListener(ctx, p.ctx, v.vm, tool)
+	p.evidence = append(p.evidence, listener)
+	return listener.Start(p.ctx, func(err error) {
+		p.stop(fmt.Errorf("protected VM %s: %w", v.options.ID, err))
+	})
+}
+
+// startService starts a foreground diagnostic under the pair lifetime; the
+// caller checks its readiness separately.
 func (p *protectedSiblingPair) startService(v *protectedSiblingVM, command string) error {
 	process := cmd.CommandContext(p.ctx, v.vm, "sh", "-c", command)
 	process.JoinBackgroundOperations = true
@@ -1206,9 +1219,7 @@ func (p *protectedSiblingPair) startService(v *protectedSiblingVM, command strin
 	process.Stdout, process.Stderr = os.Stdout, os.Stderr
 	service := &protectedSiblingService{process: process, done: make(chan struct{})}
 	return p.startOwnedService(service, v.options.ID, command, protectedSiblingDependencyOps{
-		// start creates only the process; the foreground server owns CID waits.
 		start: func(context.Context) error { return process.Start() },
-		// wait joins streams/cancellation and separately reports observed exit.
 		wait: func() (bool, error) {
 			err := process.Wait()
 			return process.ExitState.ExitCode() != -1, err
@@ -1303,6 +1314,7 @@ func (p *protectedSiblingPair) cleanup() error {
 	}
 	if p.profile == protectedSiblingMediatedRoot {
 		var diodeDrained, workloadDrained, forwardDrained bool
+		evidenceDrained := true
 		drained, err := protectedSiblingDrain(ctx, protectedSiblingDrainOps{
 			// Join borrowers while their relay/provider paths remain live.
 			joinForward: func(ctx context.Context) error {
@@ -1311,6 +1323,12 @@ func (p *protectedSiblingPair) cleanup() error {
 					err = p.shells.CloseAndWait(ctx)
 				}
 				err = errors.Join(err, p.joinServices(ctx))
+				for _, listener := range p.evidence {
+					if joinErr := listener.Join(ctx); joinErr != nil {
+						err = errors.Join(err, joinErr)
+						evidenceDrained = false
+					}
+				}
 				forwardDrained = err == nil
 				return err
 			},
@@ -1322,6 +1340,9 @@ func (p *protectedSiblingPair) cleanup() error {
 			},
 			// Native termination retains the workload and bundle, without Remove.
 			terminateWorkload: func(context.Context) (bool, error) {
+				if !evidenceDrained {
+					return false, nil
+				}
 				ctx, cancel := context.WithTimeout(context.Background(), protectedCleanupBudget)
 				defer cancel()
 				ok, err := p.terminateRole(ctx, workloadRole)
@@ -1330,13 +1351,16 @@ func (p *protectedSiblingPair) cleanup() error {
 			},
 			// No disk release is authorized by unjoined forward borrowers.
 			drainDependencies: func(ctx context.Context, workloadDrained bool) error {
-				if p.mediated == nil {
+				if p.mediated == nil || !evidenceDrained {
 					return nil
 				}
 				return p.mediated.drain(ctx, workloadDrained)
 			},
-			// Always try diode native termination, even after dependency failure.
+			// Other dependency failures do not veto diode termination.
 			terminateDiode: func(context.Context) (bool, error) {
+				if !evidenceDrained {
+					return false, nil
+				}
 				ctx, cancel := context.WithTimeout(context.Background(), protectedCleanupBudget)
 				defer cancel()
 				ok, err := p.terminateRole(ctx, diodeRole)
@@ -1346,7 +1370,7 @@ func (p *protectedSiblingPair) cleanup() error {
 		})
 		result = errors.Join(result, err)
 		safe = safe && drained
-		if p.regions != nil {
+		if p.regions != nil && evidenceDrained {
 			// Root unplug gates disposal of the VM/bundle, not reclaim of a
 			// backing whose native participants and host borrowers have drained.
 			mediatedProcessJoined := true

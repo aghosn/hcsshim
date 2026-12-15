@@ -68,7 +68,7 @@ const (
 	LogRoot
 	LogPeer
 	LogLost
-	AttestReady
+	AttestReady // Local evidence listener bound; not a peer exchange or verification.
 	TimeRegistered
 	TimeRoot
 	TimePeer

@@ -43,12 +43,18 @@ func ParseUnikraftManifest(reader io.Reader) (*UnikraftConfig, error) {
 	var manifest struct {
 		Arch   string `json:"guest_arch"`
 		Guests []struct {
+			Isolation struct {
+				SNP struct {
+					Injection string `json:"injection_type"`
+				} `json:"snp"`
+			} `json:"isolation_type"`
 			Image struct {
 				Direct *struct {
 					Processors uint64 `json:"processor_count"`
 					Pages      uint64 `json:"memory_page_count"`
 					Linux      struct {
 						CommandLine string `json:"command_line"`
+						UseInitrd   bool   `json:"use_initrd"`
 					} `json:"linux"`
 				} `json:"snp_linux_direct"`
 			} `json:"image"`
@@ -179,8 +185,11 @@ func ParseUnikraftManifest(reader io.Reader) (*UnikraftConfig, error) {
 		cfg.GCSRelay && (!cfg.LiveStorage || cfg.Network == nil) {
 		return nil, errors.New("unikraft container services require live storage, boot exports and networking")
 	}
-	if cfg.Protected && !cfg.GCSRelay {
-		return nil, errors.New("aegis_protected=1 requires mediated GCS")
+	if cfg.Protected && (!cfg.GCSRelay || cfg.MemoryMB != 128 || image.Linux.UseInitrd ||
+		manifest.Guests[0].Isolation.SNP.Injection != "restricted" ||
+		cfg.Controller != guestrequest.ScsiControllerGuids[0] ||
+		len(cfg.LUNs) != 1 || cfg.LUNs[0] != (UnikraftLUN{Root: 0, Exported: 0, ReadOnly: true})) {
+		return nil, errors.New("aegis_protected=1 requires the 128 MiB restricted SNP appliance with mediated GCS and read-only root LUN 0")
 	}
 	return cfg, nil
 }

@@ -91,6 +91,100 @@ func NewJoinedGuestCommand(ctx context.Context, host cow.ProcessHost, name strin
 	return command
 }
 
+// EvidenceListener owns a foreground guest reporter. The owner registers it
+// before Start and must cancel its lifetime and join it before native teardown.
+// Neither its readiness marker nor successful process creation proves exchange.
+type EvidenceListener struct {
+	command *cmd.Cmd
+	ready   chan struct{}
+	done    chan struct{}
+	err     error
+	exited  bool
+	matched int
+}
+
+// NewEvidenceListener prepares the owner's fixed role tool without starting it.
+func NewEvidenceListener(setup, lifetime context.Context, vm *uvm.UtilityVM, tool string) *EvidenceListener {
+	s := &EvidenceListener{ready: make(chan struct{}), done: make(chan struct{})}
+	s.command = NewJoinedGuestCommand(setup, vm, tool, "evidence-serve")
+	s.command.Context = lifetime
+	s.command.Stderr = s
+	return s
+}
+
+// Write consumes the reporter's private stderr stream, recognizing only the
+// fixed readiness line, including lines split across writes. Nothing is logged.
+func (s *EvidenceListener) Write(p []byte) (int, error) {
+	const marker = "AHV evidence listener ready\n"
+	for _, b := range p {
+		if s.matched == len(marker) {
+			break
+		}
+		if s.matched >= 0 && b == marker[s.matched] {
+			s.matched++
+			if s.matched == len(marker) {
+				close(s.ready)
+			}
+		} else if b == '\n' {
+			s.matched = 0
+		} else {
+			s.matched = -1
+		}
+	}
+	return len(p), nil
+}
+
+// Start dispatches once; an uncertain create is not proof of process exit.
+// onExit reports a lost listener independently of stderr and peer traffic.
+func (s *EvidenceListener) Start(lifetime context.Context, onExit func(error)) error {
+	if err := context.Cause(lifetime); err != nil {
+		s.exited = true // No dispatch.
+		close(s.done)
+		return err
+	}
+	if err := s.command.Start(); err != nil {
+		s.err = fmt.Errorf("evidence listener creation outcome uncertain: %w", err)
+		close(s.done)
+		return s.err
+	}
+	go func() {
+		waitErr := s.command.Process.Wait()
+		if lifetime.Err() == nil {
+			onExit(errors.Join(errors.New("local evidence listener exited unexpectedly"), waitErr))
+		}
+		s.err = s.command.Wait()
+		s.exited = s.command.ExitState.ExitCode() != -1
+		close(s.done)
+	}()
+	return nil
+}
+
+// WaitReady observes local listening, without requiring any peer request.
+func (s *EvidenceListener) WaitReady(ctx context.Context) error {
+	select {
+	case <-s.ready:
+		return context.Cause(ctx)
+	case <-s.done:
+		return errors.Join(errors.New("evidence listener ended before readiness"), s.err)
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+}
+
+// Join waits for cancellation, process exit and command I/O to finish.
+// An unobserved exit prevents owners from treating shutdown as complete.
+func (s *EvidenceListener) Join(ctx context.Context) error {
+	select {
+	case <-s.done:
+		if !s.exited {
+			return errors.Join(errors.New("evidence listener exit unobserved"), s.err)
+		}
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("evidence listener not joined: %w", ctx.Err())
+	}
+}
+
 // runGuestJoined is the protected setup/export path; ordinary runGuest stays
 // unchanged. Capture required control output independently of best-effort logging;
 // a log write failure is not a guest-command or protected-ownership failure.

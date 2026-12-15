@@ -43,6 +43,7 @@ func ownedUnikraftFixture(t *testing.T, parameters string, pages uint64) *Config
 	data, err := json.Marshal(map[string]any{
 		"guest_arch": "x64",
 		"guest_configs": []any{map[string]any{
+			"isolation_type": map[string]any{"snp": map[string]string{"injection_type": "restricted"}},
 			"image": map[string]any{"snp_linux_direct": map[string]any{
 				"processor_count": 1, "memory_page_count": pages,
 				"linux": map[string]string{"command_line": parameters},

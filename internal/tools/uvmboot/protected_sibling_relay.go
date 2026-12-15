@@ -229,9 +229,10 @@ type protectedSiblingBootstrapOps struct {
 }
 
 // protectedSiblingBootstrap enforces runProtectedSibling's combined cold-start
-// order. Diode staging and server creation precede workload Start, without
-// equating creation with socket readiness. Root/relay dependencies can await
-// peer native-running while that Start completes GCS. Every callback is joined
+// order. Diode staging and local listener creation precede workload Start,
+// which completes GCS before starting the workload's listener. The ready step
+// checks local binds, not peer exchange. Root/relay dependencies can await
+// peer native-running during Start. Every callback is joined
 // before returning, except the explicitly owned asynchronous dependency starter.
 // Failure/cancellation prevents every later step and the caller's ready/seal phase.
 func protectedSiblingBootstrap(ctx context.Context, ops protectedSiblingBootstrapOps) error {
@@ -261,8 +262,8 @@ type protectedSiblingDrainOps struct {
 }
 
 // protectedSiblingDrain marks expected relay EOF before native workload stop,
-// drains relay/provider/root while diode GCS is live, and always attempts diode
-// termination even after errors. False retains VM/bundle owners; paired leases
+// drains relay/provider/root while diode GCS is live. Termination callbacks can
+// withhold dispatch if a listener still borrows either VM. False retains VM/bundle owners; paired leases
 // are evaluated separately using native exit and host borrower completion.
 // The caller must first return from synchronous setup; joinForward closes/joins
 // remaining services and shells without destroying dependencies.

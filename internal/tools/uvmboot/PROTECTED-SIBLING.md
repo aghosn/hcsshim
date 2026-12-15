@@ -214,48 +214,28 @@ precede network setup. There is no post-GCS backing seal in paired mode.
 The paired workload takes its partition mask from the measured boot image,
 not the host startup flag; the host diode partition control remains separate.
 
-The following boot-server and relay-image examples describe the previous
-guest workflow. The S3 backing change alone does not produce compatible
-guest builds or replace those commands; the matched guest rollout is S7.
+After diode tool staging and before workload Start, the Linux diode starts
+`/run/dtb-exec/ahv-guest-ctl evidence-serve` as a separate foreground process.
+Transient bind retries can overlap workload startup. Once workload Start has
+completed GCS, the launcher starts `/usr/bin/ahv-guest-ctl evidence-serve` from
+its measured root. Readiness is each local listener's fixed stderr marker, not
+process creation, a peer connection or a response to a challenge. The Unikraft
+appliance reports its local listener via `AttestReady`; management carries no
+challenge or report. Unexpected local listener loss stops the pair.
 
-After diode tool staging and BEFORE workload Start, the pair creates a separate
-foreground `/run/dtb-exec/ahv-guest-ctl boot-server` through its owned service
-list, not behind the relay's terminal `exec /bin/gcs`. Process creation is not
-socket readiness: bounded transient CID4 setup retries may overlap workload
-native boot. No peer/GCS readiness wait precedes workload Start.
+The measured workload `/startup.sh` gate seals SELF with `0xffff` and runs the
+local `boot-collect` flow before `/init` or GCS. Failure prevents GCS startup.
+The initial AHV and SNP reports remain in guest-private `/ahv-attestation/current`;
+the verification step is a placeholder, not a policy verdict. The workload
+does not wait for diode evidence to boot. Aegis requests only the diode
+partition seal (`0x75`) after the sandbox is ready.
 
-Only this combined protected workload image carries measured `AHV_BOOT_ATTEST=1`.
-The public debug-only `-LateAhvAttestation` switch instead selects the existing
-unmarked relay-root image; backing/VMBus/root/GCS and the owned diode server
-still start normally. After attaching the workload, manually run
-`/usr/bin/ahv-guest-ctl boot-client` once. The same protocol, 300-second budget
-and fresh private output rules apply. Workload progress goes to its shell;
-diode phase/ioctl diagnostics stream to the launcher. Failure is a command
-error, not a boot gate in this mode. No repeated-fetch/reset support is added.
-Reports now describe post-boot/seal state; selected diode policies may require
-the existing pre-seal `prepare` procedure, never weakening seals. Default
-early behavior remains unchanged.
-
-After read-only dm-verity root mount, its conditional `/startup.sh` hook invokes
-the root-embedded `/usr/bin/ahv-guest-ctl boot-client` before the exact original
-`/init`/GCS launch suffix and deny-policy flags. `/init` and runc are preserved.
-There is no new public switch, post-GCS client delivery, new initramfs or kernel
-device gate. Early device discovery is allowed. AF_VSOCK port 40500 connects
-workload CID3 to diode CID4 only, never RP CID2 or IP fallback.
-
-One fresh nonce and one monotonic **300-second** budget, starting before entropy,
-cover collection/transfer/publication. The diode freezes all deduplicated current
-ProtectedShared peers across the complete SELF inventory: any Pending/Installed/
-Removing registration includes a peer; only all-Removed history is excluded.
-Require at least one peer and every report; no first-match, GPA-equality or
-single-backing selection. Missing/bad/late evidence fails boot before original
-init/GCS, without a partial success marker or recovery shell. Exact AHVF bytes
-and UNVERIFIED metadata publish atomically/freshly at `/ahv-attestation/current`
-on workload-private 0700, 72-MiB nodev/nosuid/noexec tmpfs, surviving later
-`/init` and its `/run`/`/tmp` mounts. Stale current evidence is never overwritten.
-Structure/nonce/subject consistency is not signature, attachment-hash, trusted
-identity or policy verification; no SNP evidence operation is added. Sequential
-reports are not an atomic snapshot or final seal/device-state assertion.
+Either protected guest can request fresh evidence over sibling port 40500
+(CID 3 ↔ 4 only), without changing or exporting the initial boot pair. In
+the Linux guest use `ahv-guest-ctl evidence-request --kind both --output-parent
+<private-tmpfs-directory>` with guest-local challenges. No numeric peer
+partition selector, firmware relay or CID2/IP fallback is supported. Do not
+publish challenges or plaintext reports in host logs or diagnostic bundles.
 
 The selected workload uses a validated seven-minute per-call native/GCS timeout,
 sharing the ordinary `UtilityVM.Start` core. Combined setup gets ten minutes.
@@ -264,7 +244,8 @@ legacy pair setup five minutes, and seal/cleanup budgets remain independent.
 No process-global timeout is changed. Premature server exit cancels startup,
 including during workload GCS wait; ordinary successful collection does not
 terminate the daemon. Cancellation joins server creation/Wait borrowers.
-Shutdown joins workload users and terminates/waits for the workload before
+Shutdown cancels and joins both owned evidence listeners before terminating
+either VM or retiring any lease. It terminates/waits for the workload before
 joining/quiescing the diode service and releasing the root attachment through
 live direct diode GCS. Only then can diode termination and participant-gated
 teardown/reclaim complete. Uncertain drain/release retains owners and the
@@ -472,11 +453,11 @@ only the historical integration pins above. From the complete companion runtime,
 after stopping any existing pair, use a fresh state directory:
 
 ```powershell
-.\run.ps1 diode start -ProtectedShared -MediateGCS -WorkloadPartitionSealMask 0x1 -LateAhvAttestation -StateDirectory .\runtime-owned\
+.\run.ps1 diode start -ProtectedShared -MediateGCS -StateDirectory .\runtime-owned\
 .\run.ps1 container hello-world -StateDirectory .\runtime-owned\
 .\run.ps1 container hello-world -StateDirectory .\runtime-owned\
 .\run.ps1 attach workload
-# Workload shell: /usr/bin/ahv-guest-ctl boot-client (once).
+# The workload's initial reports are local to /ahv-attestation/current.
 .\run.ps1 diode status -StateDirectory .\runtime-owned\
 .\run.ps1 diode stop -StateDirectory .\runtime-owned\
 ```
@@ -499,18 +480,17 @@ bits. Backing admission is distinct from partition sealing. Post-seal
 containers remain **pending hardware acceptance**: report native or guest
 errors rather than weakening a mask or moving sealing.
 
-Early mode uses the measured AHV relay-root image. `LateAhvAttestation` selects
-the unmarked relay-root image during preparation only; it is not a shim flag.
-The owned diode collector is `/run/sibling-exec/ahv-guest-ctl`, while the
-workload client is `/usr/bin/ahv-guest-ctl` from its verified root. Invoke late
-client once; no repeated-fetch/reset or new evidence-verification policy exists.
-AHV output remains unverified evidence. `protected-pair.log`, beside the
+The owned diode uses `/run/sibling-exec/ahv-guest-ctl`. The same measured workload
+and listener lifecycle apply with either diode. The explicit RP-transport
+rollback and legacy direct-root launches are unsealed diagnostics, not
+alternatives to the matched workload. `protected-pair.log`, beside the
 receipt, correlates guest/service diagnostics with run/VM IDs; ordinary CRI
 logs and binary-logger support are unchanged. External logger completion is
 not a native reclaim prerequisite.
 
-Sandbox stop and participant/service loss directly request pair-native shutdown,
-without waiting for child processes, attach output or guest startup commands.
+Sandbox stop and participant/service loss cancel the pair. Unlike other guest
+output borrowers, the evidence listener owners must be joined before native
+termination; uncertain exit retains the VM and backing owners for recovery.
 Only backing acquisition, protected VM Create/native HCS Start and native receipt
 observation, seals and controller calls are serialized against final reclaim;
 ordinary GCS bootstrap/policy RPCs are outside that boundary. Relay-listener
@@ -576,8 +556,8 @@ and `tcpdump`, `tc`, `ipt`, `covert`, `demo.sh` are staged aliases. The iptables
 multi-call syntax is `./ipt iptables ...`, not `./ipt ...`.
 `ahv-guest-ctl` is shared read-only and copied/chmodded into this tmpfs **only
 for the diode**; shares remain VM-owned through cleanup. Staging itself never
-invokes `prepare` or collection. Combined mode then starts the owned boot-server;
-its workload boot-client is already in the verified root, not staged via GCS.
+invokes `prepare` or collection. Combined mode starts the owned local listener;
+the workload's own tool is already in the verified root, not staged via GCS.
 
 In the **diode** shell, inspect the pre-NAT workload interface and rules:
 

@@ -19,6 +19,8 @@ import (
 	"github.com/Microsoft/hcsshim/internal/vm/vmutils"
 )
 
+// loadOwnedUnikraft checks the authored appliance selection. Package provenance
+// and the installed firmware are checked by the runtime before this launch path.
 func loadOwnedUnikraft(config *Config) (*UnikraftConfig, error) {
 	if config.UnikraftPackage == "" {
 		return nil, nil

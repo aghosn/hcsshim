@@ -71,6 +71,7 @@ type protectedPair struct {
 	uplinkAttempt      bool
 	unikraftUplinkErr  error // Startup's unresolved acquisition or unwind, not native backing state.
 	services           []*protectedService
+	evidence           []*EvidenceListener // Registration and teardown serialized by nativeMu.
 	timesync           *pairTimesync
 	log                *os.File
 	startupDone        chan struct{}
@@ -94,8 +95,8 @@ type protectedPair struct {
 
 // startProtectedPair implements the owned Bootstrap-before-Import sequence.
 // It preflights without backing, validates diode native startup before workload
-// creation, creates independent foreground AHV, root/GCS and timesync services
-// before workload Start, then checks mediation and seals before sandbox creation.
+// creation, starts diode foreground dependencies before workload Start, then
+// checks the local evidence listeners and mediation before sandbox creation.
 // Only the cloned workload receives a fresh pair-owned native timesync route;
 // pipe/device acquisition overlaps boot, with no sample/convergence handoff gate.
 // With a Unikraft diode, aegis_protected=1 selects the services needed by a
@@ -415,10 +416,12 @@ func (p *protectedPair) bootstrap(group string) error {
 	if err != nil {
 		return err
 	}
-	// These are separate foreground owners. Creation does not wait for peer
-	// offers; their guest waits overlap workload native Start and GCS bootstrap.
-	if err := p.startService(setup, &p.diode, "exec /run/sibling-exec/ahv-guest-ctl boot-server"); err != nil {
-		return err
+	// Listener creation does not wait for the local bind. The bus can receive
+	// sibling offers during native workload Start.
+	if p.regions != nil {
+		if err := p.startEvidence(setup, &p.diode, "/run/sibling-exec/ahv-guest-ctl"); err != nil {
+			return err
+		}
 	}
 	provider := `trap 'exit 1' TERM INT; ` +
 		BusLoadCommand("/run/sibling/sibling_bus.ko/sibling_bus.ko") +
@@ -436,6 +439,11 @@ func (p *protectedPair) bootstrap(group string) error {
 	}
 	if err := p.start(setup, &p.workload); err != nil {
 		return err
+	}
+	if p.regions != nil {
+		if err := p.startEvidence(setup, &p.workload, "/usr/bin/ahv-guest-ctl"); err != nil {
+			return err
+		}
 	}
 	if err := p.timesync.waitReady(setup); err != nil {
 		return err
@@ -681,12 +689,16 @@ const unikraftProviders = diodecontrol.GCSListener | diodecontrol.GCSRoot |
 	diodecontrol.LogListener | diodecontrol.LogRoot | diodecontrol.AttestReady |
 	diodecontrol.TimeRegistered | diodecontrol.TimeRoot
 
-// finishUnikraftServices verifies the diode's read-only boot disk export and
-// relay connections after workload Start. These guest checks do not hold the
+// finishUnikraftServices starts the workload's listener after workload Start
+// and verifies the diode's read-only boot disk export and relay connections.
+// These guest checks do not hold the
 // backing controller lock, so the shim can stop both VMs while a check waits.
 func (p *protectedPair) finishUnikraftServices(ctx context.Context) error {
 	ready, cancel := context.WithTimeout(ctx, protectedUnikraftReadyBudget)
 	defer cancel()
+	if err := p.startEvidence(ready, &p.workload, "/usr/bin/ahv-guest-ctl"); err != nil {
+		return err
+	}
 	if err := p.diode.vm.FinishProtectedApplianceStorage(ready); err != nil {
 		return fmt.Errorf("Unikraft native storage handshake: %w", err)
 	}
@@ -1267,7 +1279,24 @@ func (p *protectedPair) sealPartition(role string, mask uint64) (string, error) 
 	return v.vm.ID(), v.vm.SealPartition(ctx, mask)
 }
 
-// completeHandoff configures the live workload and installs owner endpoints.
+// startEvidence registers a listener before dispatch so shutdown can cancel
+// and join even a partially acquired listener before terminating its VM.
+func (p *protectedPair) startEvidence(ctx context.Context, v *protectedVMAttempt, tool string) error {
+	listener := NewEvidenceListener(ctx, p.ctx, v.vm, tool)
+	p.nativeMu.Lock()
+	if err := context.Cause(p.ctx); err != nil {
+		p.nativeMu.Unlock()
+		return err
+	}
+	p.evidence = append(p.evidence, listener)
+	p.nativeMu.Unlock()
+	return listener.Start(p.ctx, func(err error) {
+		p.stop(fmt.Errorf("protected VM %s: %w", v.options.ID, err))
+	})
+}
+
+// completeHandoff checks the listeners started around GCS initialization,
+// configures the live workload and installs owner endpoints.
 // Paired admission is observed at native Start; only legacy admission is
 // sealed here. Runtime partition seals are separate.
 func (p *protectedPair) completeHandoff(ctx context.Context) error {
@@ -1277,6 +1306,19 @@ func (p *protectedPair) completeHandoff(ctx context.Context) error {
 		p.nativeMu.Unlock()
 		if !ready {
 			return errors.New("paired startup admission was not confirmed")
+		}
+		expected := 2
+		if p.fullUnikraft() {
+			// The appliance's local listener is observed over management.
+			expected = 1
+		}
+		if len(p.evidence) != expected {
+			return errors.New("protected evidence listener set is incomplete")
+		}
+		for _, listener := range p.evidence {
+			if err := listener.WaitReady(ctx); err != nil {
+				return err
+			}
 		}
 	}
 	if err := p.configure(ctx); err != nil {
@@ -1453,8 +1495,8 @@ func protectedShutdownBlocker() error {
 	return nil
 }
 
-// close makes one native decision, excluding new acquisition and joining actual
-// native dispatch. Ordinary processes, disks and output cannot veto its attempt.
+// close joins evidence listeners before native termination. Other foreground
+// providers remain available through termination; release requires their join.
 func (p *protectedPair) close() error {
 	p.nativeMu.Lock()
 	nativeLocked := true
@@ -1464,6 +1506,19 @@ func (p *protectedPair) close() error {
 		}
 	}()
 	p.stopWatch()
+	// Cancellation is already sticky. Keep the VM and backing owners if a
+	// listener's process or stream still borrows them after the join budget.
+	if len(p.evidence) != 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), protectedCleanupBudget)
+		var joinErr error
+		for _, listener := range p.evidence {
+			joinErr = errors.Join(joinErr, listener.Join(ctx))
+		}
+		cancel()
+		if joinErr != nil {
+			return fmt.Errorf("protected evidence cleanup incomplete; retain VM and backing owners: %w", joinErr)
+		}
+	}
 	// Each participant gets an independent allowance. A failed workload stop
 	// must not prevent a diode termination attempt.
 	var nativeErr error
