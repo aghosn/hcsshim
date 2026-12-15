@@ -244,8 +244,10 @@ legacy pair setup five minutes, and seal/cleanup budgets remain independent.
 No process-global timeout is changed. Premature server exit cancels startup,
 including during workload GCS wait; ordinary successful collection does not
 terminate the daemon. Cancellation joins server creation/Wait borrowers.
-Shutdown cancels and joins both owned evidence listeners before terminating
-either VM or retiring any lease. It terminates/waits for the workload before
+Shutdown cancels the owned evidence listeners and gives them a bounded join
+before termination. A failed join does not prevent native termination. Before
+lease retirement, require confirmed native exit and drained listener borrowers.
+Shutdown terminates/waits for the workload before
 joining/quiescing the diode service and releasing the root attachment through
 live direct diode GCS. Only then can diode termination and participant-gated
 teardown/reclaim complete. Uncertain drain/release retains owners and the
@@ -488,9 +490,9 @@ receipt, correlates guest/service diagnostics with run/VM IDs; ordinary CRI
 logs and binary-logger support are unchanged. External logger completion is
 not a native reclaim prerequisite.
 
-Sandbox stop and participant/service loss cancel the pair. Unlike other guest
-output borrowers, the evidence listener owners must be joined before native
-termination; uncertain exit retains the VM and backing owners for recovery.
+Sandbox stop and participant/service loss cancel the pair. Native termination
+can unblock a stuck evidence listener. Unobserved native VM exit or a live host
+listener borrower retains the VM and backing owners for recovery.
 Only backing acquisition, protected VM Create/native HCS Start and native receipt
 observation, seals and controller calls are serialized against final reclaim;
 ordinary GCS bootstrap/policy RPCs are outside that boundary. Relay-listener
@@ -794,100 +796,56 @@ of native entry or effects. First failure/uncertainty skips later calls; earlier
 success is not rolled back. Preserve individual results, never "atomic pair
 success" or inferred unseal.
 
-## 5. Manual diode AHV collection (M1-M4)
+## 5. Local attestation and peer evidence (plan 000080 M1–M3)
 
 Use the complete canonical companion runtime (`artifacts\runtime-inputs` ->
 `dist\runtime` / `dist\runtime.zip`) and matched HV/SK/VID/Linux artifacts.
 The existing source staging, static CLI builder and manifest packaging carry
 the tool; do not make a separate package or copy mismatched binaries into one.
-Manual diagnostic validation remains in plan 000025 S6; compilation/tests for
-the early protected boot integration are deferred to plan 000029 S5.
-All `C:\os\src` builds remain manual operator work.
+Build and provenance checks are separate from hardware acceptance. All
+`C:\os\src` builds and the matched SNP lab checks below are manual operator work.
 
-From the diode's `/run/dtb-exec`, invoke `./ahv-guest-ctl` with these forms
-(angle brackets are operator inputs, brackets denote optional arguments):
+Use `/usr/bin/ahv-guest-ctl` in the workload VM. The Linux diode tool is in
+`/run/dtb-exec` for mediated `uvmboot` and `/run/sibling-exec` for the owned
+runtime. Unikraft has no shell; its appliance provides the local evidence
+service. Linux guest-local operations include:
 
 ```text
 ahv-guest-ctl self --nonce <u64> --report <file> [--wbcl <file>]
 ahv-guest-ctl dump-peers <report-file>
-ahv-guest-ctl target --partition-id <u64> --nonce <u64> --report <file> [--wbcl <file>]
-ahv-guest-ctl prepare
+ahv-guest-ctl evidence-request --kind <ahv|snp|both> --output-parent <private-tmpfs-directory>
 ```
 
-Perform the three steps separately. For example, enter two distinct fresh
-caller-chosen unsigned 64-bit nonces and copy an explicit candidate ID after
-inspecting the dump:
+`self` collects only about the calling VM; use a fresh, nonsecret nonce and a
+new private output path. `dump-peers` reads a saved report offline and
+summarizes registrations, not verified peer identities. The workload's
+measured `boot-collect` saves the initial private AHV/SNP pair before GCS;
+inspect it locally without replacing it. The early seal is `0xffff`; under
+Aegis the host seals only the diode (`0x75`) after sandbox readiness.
 
-```sh
-cd /run/dtb-exec
-printf 'Fresh self nonce (u64): '; read -r SELF_NONCE
-./ahv-guest-ctl self --nonce "$SELF_NONCE" --report /tmp/diode.ahvf --wbcl /tmp/diode.wbcl
-# Continue only after success; this dump is offline and opens no AHV device.
-./ahv-guest-ctl dump-peers /tmp/diode.ahvf
-printf 'Explicit selected partition ID (u64): '; read -r SUBJECT_ID
-printf 'Different fresh target nonce (u64): '; read -r TARGET_NONCE
-./ahv-guest-ctl target --partition-id "$SUBJECT_ID" --nonce "$TARGET_NONCE" --report /tmp/workload.ahvf --wbcl /tmp/workload.wbcl
-```
+The owner starts Linux `evidence-serve` automatically; do not launch a second
+listener. Both roles can request fresh evidence over sibling port 40500,
+using C6 v2 with one request per connection. The responder collects its own
+AHV and/or native SNP report using the guest-local challenge. No numeric
+partition selector, firmware relay or CID2/IP fallback is supported. Use a
+fresh private output directory; keep challenges and plaintext reports out of
+host commands, logs, shared paths and diagnostic exports. Unmarked diagnostics
+do not establish the paired transport or measured self-seal.
 
-Inspect each exit/status before continuing; use distinct output paths for each
-attempt so stale files are not mistaken for new evidence. IDs/nonces accept
-full-width decimal or `0x` hex; do not truncate them. A peer-table index, vSock
-CID or VM GUID is not a numeric partition ID. TARGET rejects SELF/NONE sentinels.
-The selector supports live root-direct VM subjects, not root-as-third-party or
-nested targeting; sharing is not an authorization condition on this prototype.
-The dump shows each protected peer once under `not yet attached`, `attached`,
-or `removed`, not an automatic selection. Any Installed/Removing registration
-places it in `attached`; otherwise Pending takes precedence over Removed
-history. Subject and communication-only IDs are excluded. Empty groups show
-`(none)` and must not trigger a fallback.
+Local binding and successful collection are not verification. Before releasing
+secrets, verify fresh signed evidence for both VMs after sealing, including
+`REPORT_ID` binding, the expected backing inventories and the diode's applicable
+unmapped parent state pages. Do not equate any receipt or CID with trusted identity.
 
-The groups summarize retained peer registration states, not verified current
-whole-link coverage or identity. The report still retains all per-page
-lifetimes, aliases and removed/historical registrations, including historical-only
-subject participation; those details are not printed by `dump-peers`.
-`LifetimeId` names a backing-page lifetime, not a whole group/section.
-Registration-local peer GPAs need not equal diode GPAs.
-
-All claims, nonce equality and target-ID equality are **UNVERIFIED structural
-diagnostics**, not signature/attachment-hash/expected-identity verification.
-SELF has no independently authenticated expected identity. No trusted/ready/
-isolated verdict, whole-region coverage/exclusivity policy, forwarding gate or
-key release follows. Raw root-VTL0 WBCL is separate, unsigned and not an AHVF
-attachment; saving it does not authenticate it against TPM evidence.
-
-Only the diode issues AHV ioctl requests and owns their input/response memory and
-completion, including when the report describes the workload. The combined
-workload client only receives reports, never opens the AHV device. Device presence
-and staging are not attestation success and allocate no AHV response slot.
-Outside combined protected boot, manual AHV failure is not an ordinary
-startup/networking gate.
-
-Normal allocation stays lazy. Where approved diode seals prevent later response
-allocation/sharing/growth, use only the optional manual `prepare` in section 4's
-existing ready/resume pause. It reserves the maximum 2-MiB (`0x200000`) slot,
-survives CLI close and performs no attestation, evidence or firmware query.
-Post-seal self/target reuse it without sharing growth. A failure is explicit:
-never weaken seals, reopen workload sharing or fall back to workload pages.
-
-Do not overlap collection with save/migration/HV replacement. Finish first;
-after replacement rediscover via a new self report and explicitly reselect.
-Numeric IDs are HV-instance selectors, not portable identities. No migration
-guard, drain/remapping support or safe pending continuation is implemented.
-
-Record actual observations separately from source expectations:
-
-| AHV ID (plan 000025) | Manual check and required evidence |
+| Test | Manual check and required evidence |
 | --- | --- |
-| M1 | Matched legacy direct-root protected pair, cold workload SNP cache and no preceding workload AHV request: complete self/offline dump/explicit target flow. Record cold-cache evidence and root preparation of the selected workload, not just CLI success. Trace only diode-owned request/response buffers, access and completion; workload supplies none. Self discovery must not need acquisition of peer identity. |
-| M2 | Safely exercise actual nonexistent/deleted targets, supported ways to reach unsupported subjects, large inventories/logs (including beyond the old slot), and allocation/preparation/native failures. Record errno, HV/outer/inner statuses, requester completion/resume and cleanup. Expect complete responses with bounded resize or explicit terminal limit/failure, no usable partial report or alternate-subject/legacy fallback. Do not add fault-injection seams; unsafe/unexercisable failures remain unverified. |
-| M3 | Verify diode-only delivery and no workload AHV allocation; record actual approved masks, ready identity, successful `0x200000` preparation before guarded resume, persistence after CLI exit and post-seal self/target reuse without sharing growth. Preserve failures rather than relaxing the policy. |
-| M4 | Matched current-ABI self works; ordinary and legacy direct-root protected startup/networking require no AHV request or preparation. Combined protected boot uses the mandatory early exchange above. Where available, explicitly request AHV on an unsupported host and verify failure without fallback while ordinary networking remains operational. |
+| M1 | Exercise authorized host and fast SELF seal calls, rejection cases, repeats, and first-`0x800` capture draining with approved SNP lab controls. |
+| M2 | Check both diodes' cold-start admission per backing. Observe invalid geometry, incomplete startup, and teardown without retiring live leases. Confirm post-start inventories separately from worker receipts. |
+| M3 | Run both providers and idle variants. Check private pre-GCS collection, independent post-GCS exchange in both directions, peer failure, once-only diode sealing, application I/O and cleanup. |
 
-These are pending hardware checks, not claims that U1-U3 fixtures or source
-review establish firmware, cold-cache or sealing success. Preserve source/build/
-deployed hashes, VM IDs, exact commands, nonces, selected IDs, artifacts,
-timestamps, layered statuses and cleanup observations. Cases not safely
-inducible remain explicitly unverified.
+These are pending hardware checks. Retain build IDs and non-sensitive operation
+and cleanup status; inspect report/challenge bindings privately. Record cases
+that cannot safely be induced as unverified, not passed.
 
 ## 6. Stop, failure and conservative cleanup
 

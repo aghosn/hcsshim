@@ -716,8 +716,8 @@ func workloadNICDiscoveryCommand(mac string, requireMode bool) string {
 }
 
 // Close makes one cleanup decision. Protected native dispatch is serialized with
-// termination and reclaim. Evidence listeners are joined before termination;
-// ordinary child-task and guest I/O cannot authorize or veto native reclaim.
+// termination and reclaim. Evidence listeners get a bounded join before
+// termination, and their host borrowers must drain before release.
 // Native incompleteness and released-with-publication-failure are cached, never replayed.
 func (p *Pair) Close() error {
 	return p.close(nil)

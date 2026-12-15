@@ -1290,10 +1290,21 @@ func (p *protectedSiblingPair) cleanup() error {
 	// prevents later dispatch; do not hold this fence while joining handlers.
 	p.nativeMu.Lock()
 	p.nativeMu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), protectedCleanupBudget)
-	defer cancel()
 	p.stopWatch()
 	p.watchers.Wait()
+	if len(p.evidence) != 0 {
+		// Attempt clean joins while the VMs and GCS are live, without
+		// spending the budget for shell and dependency cleanup.
+		joinCtx, cancelJoin := context.WithTimeout(context.Background(), protectedCleanupBudget)
+		for _, listener := range p.evidence {
+			if err := listener.Join(joinCtx); err != nil {
+				fmt.Fprintf(os.Stderr, "protected evidence listener did not join before termination: %v\n", err)
+			}
+		}
+		cancelJoin()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), protectedCleanupBudget)
+	defer cancel()
 	var result error
 	safe := true
 	m := p.memory
@@ -1314,7 +1325,6 @@ func (p *protectedSiblingPair) cleanup() error {
 	}
 	if p.profile == protectedSiblingMediatedRoot {
 		var diodeDrained, workloadDrained, forwardDrained bool
-		evidenceDrained := true
 		drained, err := protectedSiblingDrain(ctx, protectedSiblingDrainOps{
 			// Join borrowers while their relay/provider paths remain live.
 			joinForward: func(ctx context.Context) error {
@@ -1323,12 +1333,6 @@ func (p *protectedSiblingPair) cleanup() error {
 					err = p.shells.CloseAndWait(ctx)
 				}
 				err = errors.Join(err, p.joinServices(ctx))
-				for _, listener := range p.evidence {
-					if joinErr := listener.Join(ctx); joinErr != nil {
-						err = errors.Join(err, joinErr)
-						evidenceDrained = false
-					}
-				}
 				forwardDrained = err == nil
 				return err
 			},
@@ -1340,9 +1344,6 @@ func (p *protectedSiblingPair) cleanup() error {
 			},
 			// Native termination retains the workload and bundle, without Remove.
 			terminateWorkload: func(context.Context) (bool, error) {
-				if !evidenceDrained {
-					return false, nil
-				}
 				ctx, cancel := context.WithTimeout(context.Background(), protectedCleanupBudget)
 				defer cancel()
 				ok, err := p.terminateRole(ctx, workloadRole)
@@ -1351,16 +1352,13 @@ func (p *protectedSiblingPair) cleanup() error {
 			},
 			// No disk release is authorized by unjoined forward borrowers.
 			drainDependencies: func(ctx context.Context, workloadDrained bool) error {
-				if p.mediated == nil || !evidenceDrained {
+				if p.mediated == nil {
 					return nil
 				}
 				return p.mediated.drain(ctx, workloadDrained)
 			},
 			// Other dependency failures do not veto diode termination.
 			terminateDiode: func(context.Context) (bool, error) {
-				if !evidenceDrained {
-					return false, nil
-				}
 				ctx, cancel := context.WithTimeout(context.Background(), protectedCleanupBudget)
 				defer cancel()
 				ok, err := p.terminateRole(ctx, diodeRole)
@@ -1370,7 +1368,19 @@ func (p *protectedSiblingPair) cleanup() error {
 		})
 		result = errors.Join(result, err)
 		safe = safe && drained
-		if p.regions != nil && evidenceDrained {
+		evidenceJoined := true
+		drainCtx, cancelDrain := context.WithTimeout(context.Background(), protectedCleanupBudget)
+		for _, listener := range p.evidence {
+			if joined, err := listener.Drain(drainCtx); !joined {
+				evidenceJoined = false
+				result = errors.Join(result, err)
+			} else if err != nil {
+				fmt.Fprintf(os.Stderr, "protected evidence listener drained with an error: %v\n", err)
+			}
+		}
+		cancelDrain()
+		safe = safe && evidenceJoined
+		if p.regions != nil {
 			// Root unplug gates disposal of the VM/bundle, not reclaim of a
 			// backing whose native participants and host borrowers have drained.
 			mediatedProcessJoined := true
@@ -1396,11 +1406,14 @@ func (p *protectedSiblingPair) cleanup() error {
 					fmt.Fprintf(os.Stderr, "protected sibling timesync exited: %v\n", err)
 				}
 			}
-			workloadEligible := workloadDrained && forwardDrained && timesyncJoined
-			diodeEligible := diodeDrained && forwardDrained && timesyncJoined && mediatedProcessJoined
-			retireErr := p.regions.Retire(diodeEligible, workloadEligible, protectedCleanupBudget)
-			result = errors.Join(result, retireErr)
-			safe = safe && mediatedProcessJoined && timesyncJoined && retireErr == nil
+			workloadEligible := workloadDrained && forwardDrained && timesyncJoined && evidenceJoined
+			diodeEligible := diodeDrained && forwardDrained && timesyncJoined && evidenceJoined && mediatedProcessJoined
+			safe = safe && mediatedProcessJoined && timesyncJoined
+			if evidenceJoined {
+				retireErr := p.regions.Retire(diodeEligible, workloadEligible, protectedCleanupBudget)
+				result = errors.Join(result, retireErr)
+				safe = safe && retireErr == nil
+			}
 		}
 		// Provider I/O and every participant must be drained before changing
 		// protected mapping/backing state. Reclaim still uses its native gate.

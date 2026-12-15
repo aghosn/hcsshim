@@ -1279,8 +1279,8 @@ func (p *protectedPair) sealPartition(role string, mask uint64) (string, error) 
 	return v.vm.ID(), v.vm.SealPartition(ctx, mask)
 }
 
-// startEvidence registers a listener before dispatch so shutdown can cancel
-// and join even a partially acquired listener before terminating its VM.
+// startEvidence registers a listener before dispatch so shutdown owns any
+// partial acquisition through native termination and borrower drainage.
 func (p *protectedPair) startEvidence(ctx context.Context, v *protectedVMAttempt, tool string) error {
 	listener := NewEvidenceListener(ctx, p.ctx, v.vm, tool)
 	p.nativeMu.Lock()
@@ -1495,8 +1495,8 @@ func protectedShutdownBlocker() error {
 	return nil
 }
 
-// close joins evidence listeners before native termination. Other foreground
-// providers remain available through termination; release requires their join.
+// close attempts to join evidence listeners before terminating both VMs.
+// Native exit and subsequent host borrower drainage gate release.
 func (p *protectedPair) close() error {
 	p.nativeMu.Lock()
 	nativeLocked := true
@@ -1506,18 +1506,16 @@ func (p *protectedPair) close() error {
 		}
 	}()
 	p.stopWatch()
-	// Cancellation is already sticky. Keep the VM and backing owners if a
-	// listener's process or stream still borrows them after the join budget.
+	// Cancellation is already sticky. Try a clean listener join first, but
+	// native termination may be needed to unblock a stuck guest command.
 	if len(p.evidence) != 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), protectedCleanupBudget)
-		var joinErr error
 		for _, listener := range p.evidence {
-			joinErr = errors.Join(joinErr, listener.Join(ctx))
+			if err := listener.Join(ctx); err != nil {
+				log.G(ctx).WithError(err).Warn("protected evidence listener did not join before termination")
+			}
 		}
 		cancel()
-		if joinErr != nil {
-			return fmt.Errorf("protected evidence cleanup incomplete; retain VM and backing owners: %w", joinErr)
-		}
 	}
 	// Each participant gets an independent allowance. A failed workload stop
 	// must not prevent a diode termination attempt.
@@ -1538,12 +1536,21 @@ func (p *protectedPair) close() error {
 		ctx, cancel := context.WithTimeout(context.Background(), protectedCleanupBudget)
 		select {
 		case <-p.startupDone:
-			borrowErr := p.drainPairedBorrowers(ctx)
-			nativeErr = errors.Join(nativeErr, borrowErr,
-				p.regions.Retire(borrowErr == nil && drained[&p.diode], borrowErr == nil && drained[&p.workload], protectedCleanupBudget))
+			if borrowErr := p.drainPairedBorrowers(ctx); borrowErr != nil {
+				nativeErr = errors.Join(nativeErr, borrowErr)
+			} else {
+				nativeErr = errors.Join(nativeErr,
+					p.regions.Retire(drained[&p.diode], drained[&p.workload], protectedCleanupBudget))
+			}
 		case <-ctx.Done():
 			nativeErr = errors.Join(nativeErr, ctx.Err())
 		}
+		cancel()
+	} else if len(p.evidence) != 0 {
+		// The single-backing path must also retain VM handles while any
+		// listener still borrows them. Registration is fenced by nativeMu.
+		ctx, cancel := context.WithTimeout(context.Background(), protectedCleanupBudget)
+		nativeErr = errors.Join(nativeErr, p.drainEvidence(ctx))
 		cancel()
 	}
 	// Actual exits permit the attempt; native participant/progress checks still
@@ -1596,10 +1603,10 @@ func (p *protectedPair) close() error {
 	return nil
 }
 
-// drainPairedBorrowers joins live shell, service and timesync work after the
+// drainPairedBorrowers joins live evidence, shell, service and timesync work after the
 // startup owner has returned. A timeout retains the native backing owners.
 func (p *protectedPair) drainPairedBorrowers(ctx context.Context) error {
-	var result error
+	result := p.drainEvidence(ctx)
 	if shells, ok := p.pair.interactiveCloser.(*ShellServer); ok {
 		if err := shells.CloseAndWait(ctx); err != nil {
 			result = errors.Join(result, err)
@@ -1622,6 +1629,20 @@ func (p *protectedPair) drainPairedBorrowers(ctx context.Context) error {
 				log.G(ctx).WithError(err).Warn("protected timesync exited with an error")
 			}
 			p.timesync = nil
+		}
+	}
+	return result
+}
+
+// drainEvidence blocks release only for a live host borrower. A terminal
+// command error is diagnostic once native termination has been observed.
+func (p *protectedPair) drainEvidence(ctx context.Context) error {
+	var result error
+	for _, listener := range p.evidence {
+		if joined, err := listener.Drain(ctx); !joined {
+			result = errors.Join(result, err)
+		} else if err != nil {
+			log.G(ctx).WithError(err).Warn("protected evidence listener drained with an error")
 		}
 	}
 	return result

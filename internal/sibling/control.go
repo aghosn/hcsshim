@@ -92,7 +92,8 @@ func NewJoinedGuestCommand(ctx context.Context, host cow.ProcessHost, name strin
 }
 
 // EvidenceListener owns a foreground guest reporter. The owner registers it
-// before Start and must cancel its lifetime and join it before native teardown.
+// before Start, cancels and attempts a join before native termination, and
+// requires host borrower completion before releasing VM or backing ownership.
 // Neither its readiness marker nor successful process creation proves exchange.
 type EvidenceListener struct {
 	command *cmd.Cmd
@@ -171,8 +172,8 @@ func (s *EvidenceListener) WaitReady(ctx context.Context) error {
 	}
 }
 
-// Join waits for cancellation, process exit and command I/O to finish.
-// An unobserved exit prevents owners from treating shutdown as complete.
+// Join waits for a clean pre-termination join, including observed process exit.
+// After native termination use Drain to check host borrowers independently.
 func (s *EvidenceListener) Join(ctx context.Context) error {
 	select {
 	case <-s.done:
@@ -183,6 +184,25 @@ func (s *EvidenceListener) Join(ctx context.Context) error {
 	case <-ctx.Done():
 		return fmt.Errorf("evidence listener not joined: %w", ctx.Err())
 	}
+}
+
+// Drain waits for all host command and stream work. A completed borrower can
+// still have an error or an unobserved guest exit; native exit is checked separately.
+func (s *EvidenceListener) Drain(ctx context.Context) (bool, error) {
+	select {
+	case <-s.done:
+	case <-ctx.Done():
+		// Prefer a completed borrower if its publication raced the deadline.
+		select {
+		case <-s.done:
+		default:
+			return false, fmt.Errorf("evidence listener borrower did not finish: %w", ctx.Err())
+		}
+	}
+	if !s.exited {
+		return true, errors.New("evidence listener exit unobserved")
+	}
+	return true, s.err
 }
 
 // runGuestJoined is the protected setup/export path; ordinary runGuest stays
