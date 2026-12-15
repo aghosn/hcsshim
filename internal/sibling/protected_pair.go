@@ -699,8 +699,8 @@ func (p *protectedPair) finishUnikraftServices(ctx context.Context) error {
 	return p.waitUnikraftWorkloadServices(ready)
 }
 
-// handoffUnikraft configures storage and networking and seals admission after
-// run has joined both Starts, the storage handshake and service readiness.
+// handoffUnikraft confirms startup-sealed admission and configures storage and
+// networking after both Starts, the storage handshake and service readiness.
 func (p *protectedPair) handoffUnikraft(ctx context.Context) error {
 	if err := p.completeHandoff(ctx); err != nil {
 		return err
@@ -971,7 +971,7 @@ func (p *protectedPair) startWithNativeCompletion(ctx context.Context, v *protec
 			p.observeFailedStartup(v)
 			return fmt.Errorf("protected native start %s (progress uncertain): %w", v.options.ID, nativeErr)
 		}
-		if p.unikraft != nil {
+		if p.unikraft != nil || p.regions != nil {
 			// Cancellation and console loss are not native receipt evidence.
 			// Observe completed Start with an independent, bounded native query.
 			var cancel context.CancelFunc

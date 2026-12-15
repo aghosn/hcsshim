@@ -262,8 +262,8 @@ type protectedSiblingDrainOps struct {
 
 // protectedSiblingDrain marks expected relay EOF before native workload stop,
 // drains relay/provider/root while diode GCS is live, and always attempts diode
-// termination even after errors. False forbids backing teardown/release and
-// owner deletion; cancellation or failed observations never imply drainage.
+// termination even after errors. False retains VM/bundle owners; paired leases
+// are evaluated separately using native exit and host borrower completion.
 // The caller must first return from synchronous setup; joinForward closes/joins
 // remaining services and shells without destroying dependencies.
 func protectedSiblingDrain(ctx context.Context, ops protectedSiblingDrainOps) (bool, error) {

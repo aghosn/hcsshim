@@ -105,7 +105,8 @@ func (p *ProtectedPairRegions) MarkUnknown(workload bool) {
 // authority. The returned byte GPA refers only to the sibling link.
 func (p *ProtectedPairRegions) ObserveStartup(workload bool, settings []uvm.LCOWSharedMemoryRegion, receipts []hcsschema.SharedMemoryRegionInfo, failed bool) (uint64, error) {
 	var result error
-	if len(receipts) != len(settings) {
+	if len(settings) != 2 || len(receipts) != len(settings) {
+		p.MarkUnknown(workload)
 		result = errors.New("unexpected number of paired startup regions")
 	}
 	var linkGPA uint64

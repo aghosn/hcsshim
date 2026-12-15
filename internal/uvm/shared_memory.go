@@ -195,6 +195,9 @@ func validatePairedProtectedRegions(opts *OptionsLCOW) error {
 	if opts.ConfidentialLCOWOptions == nil || opts.ConfidentialCommonOptions == nil {
 		return errors.New("paired protected regions require confidential LCOW options")
 	}
+	if !opts.SecurityPolicyEnabled || opts.GuestStateFilePath == "" {
+		return errors.New("paired protected regions require a security-enabled VMGS boot")
+	}
 	role := hcsschema.SiblingCommunicationEndpointRoleBackend
 	mode := hcsschema.ProtectedSharedBackingBootstrap
 	var attestationBytes int32 = 0x200000
@@ -307,16 +310,17 @@ func validateProtectedSharedOptions(opts *OptionsLCOW) error {
 		if !seen[uri] {
 			return fmt.Errorf("protected startup requires controller capability %q", uri)
 		}
-		if paired {
-			// Different handle values may be duplicates of the same controller file.
-			compare := windows.NewLazySystemDLL("kernelbase.dll").NewProc("CompareObjectHandles")
-			if err := compare.Find(); err != nil {
-				return fmt.Errorf("compare paired protected controller capabilities: %w", err)
-			}
-			a, b := opts.ProtectedSharedResources[0], opts.ProtectedSharedResources[1]
-			if same, _, _ := compare.Call(uintptr(a.Handle), uintptr(b.Handle)); same != 0 {
-				return errors.New("paired regions cannot share a controller file")
-			}
+	}
+	if paired {
+		// Both controllers are accounted for. Different handle values may
+		// still be duplicates of the same controller file.
+		compare := windows.NewLazySystemDLL("kernelbase.dll").NewProc("CompareObjectHandles")
+		if err := compare.Find(); err != nil {
+			return fmt.Errorf("compare paired protected controller capabilities: %w", err)
+		}
+		a, b := opts.ProtectedSharedResources[0], opts.ProtectedSharedResources[1]
+		if same, _, _ := compare.Call(uintptr(a.Handle), uintptr(b.Handle)); same != 0 {
+			return errors.New("paired regions cannot share a controller file")
 		}
 	}
 	return nil
@@ -575,6 +579,10 @@ func validateProtectedSharedModify(region hcsschema.SharedMemoryRegion, resource
 // Cancellation/failed receipt acquisition never proves no work or safe release.
 func (uvm *UtilityVM) ModifyProtectedSharedWithOutcome(ctx context.Context, region hcsschema.SharedMemoryRegion, resource hcsv2.OperationResource) ProtectedSharedModifyOutcome {
 	var outcome ProtectedSharedModifyOutcome
+	if region.ProtectedSharedPurpose == "" && region.SealBackingAfterInstall != nil {
+		outcome.ActionError = errors.New("protected Modify cannot specify a startup seal without a region purpose")
+		return outcome
+	}
 	if opts, ok := uvm.createOpts.(*OptionsLCOW); ok {
 		for _, created := range opts.SharedMemoryRegions {
 			if !strings.EqualFold(created.SectionName, region.SectionName) {

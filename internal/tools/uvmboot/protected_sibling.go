@@ -357,6 +357,9 @@ func preflightProtectedSiblingProfile(c *launchOptions) (protectedSiblingProfile
 			if err != nil {
 				return profile, err
 			}
+			if options.DisableTimeSyncService {
+				return profile, errors.New("protected mediated root requires timesync")
+			}
 			if options.GuestStateFilePath == "" || !options.SecurityPolicyEnabled ||
 				options.HclEnabled == nil || *options.HclEnabled || options.AllowOvercommit ||
 				options.EnableDeferredCommit || !options.DmVerityMode || options.SiblingRoot != (i == 1) ||
@@ -504,8 +507,9 @@ func runProtectedSibling(c *launchOptions) (resultErr error) {
 		}
 		if p.retainProcess {
 			// Returning to main would exit and close the retained capabilities.
-			// A repeated normal stop cannot authorize that or replay cleanup.
+			// Leave subsequent interrupts to the operator; do not replay cleanup.
 			fmt.Fprintln(os.Stderr, resultErr)
+			stopSignals()
 			for {
 				time.Sleep(time.Hour)
 			}
@@ -530,6 +534,9 @@ func runProtectedSibling(c *launchOptions) (resultErr error) {
 		v := &protectedSiblingVM{options: options, role: role}
 		p.workers = append(p.workers, v)
 		p.seals[i].vmID = options.ID
+		if profile == protectedSiblingMediatedRoot && options.DisableTimeSyncService {
+			return errors.New("protected mediated root requires timesync")
+		}
 		if options.GuestStateFilePath == "" || !options.SecurityPolicyEnabled ||
 			options.HclEnabled == nil || *options.HclEnabled || options.AllowOvercommit ||
 			options.EnableDeferredCommit || !options.DmVerityMode ||
@@ -1006,13 +1013,13 @@ func (p *protectedSiblingPair) observeFailedStartup(v *protectedSiblingVM) {
 // watch observes a successfully started VM until pair cleanup cancels watchers.
 // An unexpected exit cancels every forward operation, including peer startup and
 // guest readiness, through the seal-attempt gate. It never changes backing state.
-// cleanup joins the goroutine before closing VM handles; WaitCtx's own errors
-// are retained as the cause.
+// cleanup joins the goroutine before closing VM handles. Native exit is
+// observed independently of output, and its error is retained as the cause.
 func (p *protectedSiblingPair) watch(v *protectedSiblingVM) {
 	p.watchers.Add(1)
 	go func() {
 		defer p.watchers.Done()
-		err := v.vm.WaitCtx(p.watchCtx)
+		err := v.vm.WaitNativeExit(p.watchCtx)
 		if p.watchCtx.Err() == nil {
 			p.stop(errors.Join(fmt.Errorf("protected VM %s exited", v.options.ID), err, v.vm.ExitError()))
 		}
@@ -1295,7 +1302,7 @@ func (p *protectedSiblingPair) cleanup() error {
 		}
 	}
 	if p.profile == protectedSiblingMediatedRoot {
-		var diodeDrained, workloadDrained, forwardDrained, dependenciesDrained bool
+		var diodeDrained, workloadDrained, forwardDrained bool
 		drained, err := protectedSiblingDrain(ctx, protectedSiblingDrainOps{
 			// Join borrowers while their relay/provider paths remain live.
 			joinForward: func(ctx context.Context) error {
@@ -1324,12 +1331,9 @@ func (p *protectedSiblingPair) cleanup() error {
 			// No disk release is authorized by unjoined forward borrowers.
 			drainDependencies: func(ctx context.Context, workloadDrained bool) error {
 				if p.mediated == nil {
-					dependenciesDrained = true
 					return nil
 				}
-				err := p.mediated.drain(ctx, workloadDrained)
-				dependenciesDrained = err == nil
-				return err
+				return p.mediated.drain(ctx, workloadDrained)
 			},
 			// Always try diode native termination, even after dependency failure.
 			terminateDiode: func(context.Context) (bool, error) {
@@ -1343,22 +1347,36 @@ func (p *protectedSiblingPair) cleanup() error {
 		result = errors.Join(result, err)
 		safe = safe && drained
 		if p.regions != nil {
-			borrowersDrained := forwardDrained && dependenciesDrained
+			// Root unplug gates disposal of the VM/bundle, not reclaim of a
+			// backing whose native participants and host borrowers have drained.
+			mediatedProcessJoined := true
+			if p.mediated != nil && p.mediated.attempted {
+				joinCtx, cancel := context.WithTimeout(context.Background(), protectedCleanupBudget)
+				select {
+				case <-p.mediated.done:
+				case <-joinCtx.Done():
+					mediatedProcessJoined = false
+					result = errors.Join(result, fmt.Errorf("protected diode relay borrower did not join: %w", joinCtx.Err()))
+				}
+				cancel()
+			}
+			timesyncJoined := true
 			if p.timesync != nil {
 				timeCtx, cancel := context.WithTimeout(context.Background(), protectedCleanupBudget)
 				joined, err := p.timesync.Drain(timeCtx)
 				cancel()
+				timesyncJoined = joined
 				if !joined {
-					borrowersDrained = false
-					safe = false
 					result = errors.Join(result, err)
 				} else if err != nil {
 					fmt.Fprintf(os.Stderr, "protected sibling timesync exited: %v\n", err)
 				}
 			}
-			retireErr := p.regions.Retire(diodeDrained && borrowersDrained, workloadDrained && borrowersDrained, protectedCleanupBudget)
+			workloadEligible := workloadDrained && forwardDrained && timesyncJoined
+			diodeEligible := diodeDrained && forwardDrained && timesyncJoined && mediatedProcessJoined
+			retireErr := p.regions.Retire(diodeEligible, workloadEligible, protectedCleanupBudget)
 			result = errors.Join(result, retireErr)
-			safe = safe && retireErr == nil
+			safe = safe && mediatedProcessJoined && timesyncJoined && retireErr == nil
 		}
 		// Provider I/O and every participant must be drained before changing
 		// protected mapping/backing state. Reclaim still uses its native gate.
@@ -1441,25 +1459,23 @@ func (p *protectedSiblingPair) cleanup() error {
 			}
 		}
 	}
+	// Housekeeping failures after native, root and VM release are still errors,
+	// but no longer justify keeping the owning launcher alive.
+	var housekeepingErr error
 	if safe {
-		var releaseErr error
 		if p.uplinkClose != nil {
-			releaseErr = errors.Join(releaseErr, p.uplinkClose())
+			housekeepingErr = errors.Join(housekeepingErr, p.uplinkClose())
 		}
 		for _, v := range p.workers {
 			if v.bundleOwned && (!v.attempted || v.closed) {
-				releaseErr = errors.Join(releaseErr, os.RemoveAll(v.options.BundleDirectory))
+				housekeepingErr = errors.Join(housekeepingErr, os.RemoveAll(v.options.BundleDirectory))
 			}
 		}
 		if p.cpuGroups != nil {
-			releaseErr = errors.Join(releaseErr, p.cpuGroups.close(ctx))
+			housekeepingErr = errors.Join(housekeepingErr, p.cpuGroups.close(ctx))
 		}
-		if p.controlSession != nil && releaseErr == nil {
-			releaseErr = p.controlSession.Close()
-		}
-		result = errors.Join(result, releaseErr)
-		if releaseErr != nil {
-			safe = false
+		if p.controlSession != nil && housekeepingErr == nil {
+			housekeepingErr = p.controlSession.Close()
 		}
 	}
 	if !safe {
@@ -1474,14 +1490,14 @@ func (p *protectedSiblingPair) cleanup() error {
 				history.LeaseID, history.InitializedPages, history.SealedPages, history.TeardownPages,
 				history.ReclaimedPages, history.ZeroVerifiedBytes, history.Unknown))
 		}
-	} else if m != nil && m.Diagnostics().CreateAttempted {
+	} else if housekeepingErr == nil && m != nil && m.Diagnostics().CreateAttempted {
 		history := m.Diagnostics()
 		fmt.Printf("protected sibling cleanup: lease=%d reclaimed=%d zero-verified-bytes=%d resources released\n",
 			history.LeaseID, history.ReclaimedPages, history.ZeroVerifiedBytes)
-	} else if p.regions != nil && p.regions.LinkDiagnostics().CreateAttempted {
+	} else if housekeepingErr == nil && p.regions != nil && p.regions.LinkDiagnostics().CreateAttempted {
 		fmt.Println("protected sibling cleanup: all three protected backings reclaimed, zero verified and released")
 	}
-	return errors.Join(result, ctx.Err())
+	return errors.Join(result, housekeepingErr, ctx.Err())
 }
 
 // terminateRole observes native drainage for the combined cleanup without
@@ -1502,6 +1518,9 @@ func (p *protectedSiblingPair) terminateRole(ctx context.Context, role string) (
 		waitErr := v.vm.WaitNativeExit(ctx)
 		if waitErr == nil {
 			v.drained = true
+			if hcsv2.IsAlreadyStopped(terminateErr) {
+				terminateErr = nil
+			}
 		}
 		var result error
 		if terminateErr != nil {
