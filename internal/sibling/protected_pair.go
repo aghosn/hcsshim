@@ -1495,8 +1495,8 @@ func protectedShutdownBlocker() error {
 	return nil
 }
 
-// close attempts to join evidence listeners before terminating both VMs.
-// Native exit and subsequent host borrower drainage gate release.
+// close stops the native watch and terminates both VMs after stop cancels the
+// pair context. Native exit and subsequent host borrower drainage gate release.
 func (p *protectedPair) close() error {
 	p.nativeMu.Lock()
 	nativeLocked := true
@@ -1506,17 +1506,7 @@ func (p *protectedPair) close() error {
 		}
 	}()
 	p.stopWatch()
-	// Cancellation is already sticky. Try a clean listener join first, but
-	// native termination may be needed to unblock a stuck guest command.
-	if len(p.evidence) != 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), protectedCleanupBudget)
-		for _, listener := range p.evidence {
-			if err := listener.Join(ctx); err != nil {
-				log.G(ctx).WithError(err).Warn("protected evidence listener did not join before termination")
-			}
-		}
-		cancel()
-	}
+	// Native termination can be required to unblock guest evidence commands.
 	// Each participant gets an independent allowance. A failed workload stop
 	// must not prevent a diode termination attempt.
 	var nativeErr error

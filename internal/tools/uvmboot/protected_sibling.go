@@ -1292,17 +1292,6 @@ func (p *protectedSiblingPair) cleanup() error {
 	p.nativeMu.Unlock()
 	p.stopWatch()
 	p.watchers.Wait()
-	if len(p.evidence) != 0 {
-		// Attempt clean joins while the VMs and GCS are live, without
-		// spending the budget for shell and dependency cleanup.
-		joinCtx, cancelJoin := context.WithTimeout(context.Background(), protectedCleanupBudget)
-		for _, listener := range p.evidence {
-			if err := listener.Join(joinCtx); err != nil {
-				fmt.Fprintf(os.Stderr, "protected evidence listener did not join before termination: %v\n", err)
-			}
-		}
-		cancelJoin()
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), protectedCleanupBudget)
 	defer cancel()
 	var result error
@@ -1368,6 +1357,7 @@ func (p *protectedSiblingPair) cleanup() error {
 		})
 		result = errors.Join(result, err)
 		safe = safe && drained
+		// Native termination can be required to unblock guest evidence commands.
 		evidenceJoined := true
 		drainCtx, cancelDrain := context.WithTimeout(context.Background(), protectedCleanupBudget)
 		for _, listener := range p.evidence {

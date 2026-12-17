@@ -13,6 +13,47 @@ import (
 	"time"
 )
 
+// TestEvidenceListener distinguishes the exact local bind marker from other
+// output and host borrower completion from guest process exit, without a VM.
+func TestEvidenceListener(t *testing.T) {
+	listener := &EvidenceListener{ready: make(chan struct{}), done: make(chan struct{})}
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	for _, chunk := range []string{"prefix AHV evidence listener ready\nAHV evidence", " listener ready"} {
+		if n, err := listener.Write([]byte(chunk)); n != len(chunk) || err != nil {
+			t.Fatalf("Write(%q) = (%d, %v)", chunk, n, err)
+		}
+		select {
+		case <-listener.ready:
+			t.Fatalf("readiness signaled before an exact complete line after %q", chunk)
+		default:
+		}
+	}
+	if err := listener.WaitReady(expired); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitReady before marker completed = %v, want deadline exceeded", err)
+	}
+	if n, err := listener.Write([]byte("\n")); n != 1 || err != nil {
+		t.Fatalf("Write(newline) = (%d, %v)", n, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := listener.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady after split marker = %v", err)
+	}
+	if joined, err := listener.Drain(expired); joined || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Drain with pending borrower = (%t, %v), want false and deadline exceeded", joined, err)
+	}
+	close(listener.done)
+	if joined, err := listener.Drain(ctx); !joined || err == nil || err.Error() != "evidence listener exit unobserved" {
+		t.Fatalf("Drain with unobserved exit = (%t, %v), want true and unobserved exit error", joined, err)
+	}
+	clean := &EvidenceListener{done: make(chan struct{}), exited: true}
+	close(clean.done)
+	if joined, err := clean.Drain(ctx); !joined || err != nil {
+		t.Fatalf("Drain with clean completion = (%t, %v), want true and nil", joined, err)
+	}
+}
+
 func TestStorageProviderDirectIOStartup(t *testing.T) {
 	shell, err := exec.LookPath("wsl.exe")
 	if err != nil {
