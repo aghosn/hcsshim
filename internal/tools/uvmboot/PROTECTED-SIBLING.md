@@ -244,9 +244,10 @@ legacy pair setup five minutes, and seal/cleanup budgets remain independent.
 No process-global timeout is changed. Premature server exit cancels startup,
 including during workload GCS wait; ordinary successful collection does not
 terminate the daemon. Cancellation joins server creation/Wait borrowers.
-Shutdown cancels the owned evidence listeners and gives them a bounded join
-before termination. A failed join does not prevent native termination. Before
-lease retirement, require confirmed native exit and drained listener borrowers.
+Shutdown cancels the owned evidence listeners and proceeds to native
+termination without waiting for them. Lease retirement and VM handle closure
+require confirmed native exit and post-termination host borrower drainage
+via `EvidenceListener.Drain`.
 Shutdown terminates/waits for the workload before
 joining/quiescing the diode service and releasing the root attachment through
 live direct diode GCS. Only then can diode termination and participant-gated
